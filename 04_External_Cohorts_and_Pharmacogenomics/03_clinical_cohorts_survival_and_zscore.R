@@ -112,9 +112,24 @@ z9_rows[["GSE176307"]] <- data.frame(
 
 # ------------------------------------------------------------------------------
 # 3. TCGA-BLCA surgery alone (KM n = 194; Cox positive follow-up n = 193) &
-#    platinum interaction (n = 295) for IGF1R, plasticity, and ERBB2
+#    strict platinum interaction (n = 95 genuine platinum + n = 193 surgery = 288)
+#    for IGF1R, plasticity, and ERBB2, plus Stage + Age + Sex sensitivity
 # ------------------------------------------------------------------------------
 tcga <- read.csv(file.path(coh_dir, "TCGA_BLCA_surgery_vs_platinum.csv"), stringsAsFactors = FALSE)
+if ("gdc_agents" %in% colnames(tcga)) {
+  tcga <- tcga %>%
+    mutate(
+      gdc_platinum_chemo = grepl("cisplatin|carboplatin|oxaliplatin|platin",
+                                 ifelse(is.na(gdc_agents), "", gdc_agents),
+                                 ignore.case = TRUE),
+      treatment = case_when(
+        treatment == "Surgery_only" ~ "Surgery_only",
+        gdc_platinum_chemo          ~ "Platinum",
+        TRUE                        ~ "Other_non_platinum"
+      )
+    )
+}
+
 tcga_surg_km  <- tcga %>% filter(treatment == "Surgery_only", !is.na(IGF1R))
 tcga_surg_cox <- tcga_surg_km %>% filter(os_months > 0) %>% mutate(IGF1R_z = as.numeric(scale(IGF1R)))
 
@@ -124,7 +139,7 @@ r_surg    <- cox_row_ci(cox_surg, "IGF1R_z")
 
 z9_rows[["TCGA_surgery"]] <- data.frame(
   cohort = "TCGA surgery", modality = "Surgery only", n = nrow(tcga_surg_cox),
-  endpoint = "Overall survival per s.d. IGF1R (Cox; positive follow-up)",
+  endpoint = "Overall survival per s.d. IGF1R (Cox; positive follow-up n=193)",
   effect = sprintf("HR=%.2f (%.2f-%.2f)", r_surg$hr, r_surg$lo, r_surg$hi),
   p_value = r_surg$p, z_resist = r_surg$z, stringsAsFactors = FALSE
 )
@@ -137,6 +152,9 @@ tcga_int <- tcga %>%
     plast_z     = as.numeric(scale(plasticity)),
     ERBB2_z     = as.numeric(scale(ERBB2))
   )
+
+cat(sprintf("TCGA-BLCA strict interaction cohort: n = %d (Surgery only = %d; strict Platinum = %d)\n",
+            nrow(tcga_int), sum(tcga_int$is_platinum == 0), sum(tcga_int$is_platinum == 1)))
 
 int_models <- list(
   IGF1R_x_Platinum      = coxph(Surv(os_months, os_event) ~ IGF1R_z * is_platinum, data = tcga_int),
@@ -152,33 +170,81 @@ int_df <- do.call(rbind, lapply(names(int_models), function(nm) {
              z = unname(sm[it, "z"]), p_value = unname(sm[it, "Pr(>|z|)"]),
              stringsAsFactors = FALSE)
 }))
-write.csv(int_df, file.path(output_dir, "TCGA_BLCA_platinum_interactions_295.csv"), row.names = FALSE)
+write.csv(int_df, file.path(output_dir, "TCGA_BLCA_platinum_interactions_288.csv"), row.names = FALSE)
+
+# Stage + Age + Sex adjusted sensitivity for strict platinum interactions
+stage_col <- intersect(c("gdc_stage", "stage", "AJCC_PATHOLOGIC_TUMOR_STAGE"), colnames(tcga_int))[1]
+age_col   <- intersect(c("age", "AGE"), colnames(tcga_int))[1]
+sex_col   <- intersect(c("sex", "SEX"), colnames(tcga_int))[1]
+if (!is.na(stage_col) && !is.na(age_col) && !is.na(sex_col)) {
+  tcga_adj <- tcga_int %>%
+    mutate(
+      stage_cov = as.factor(.data[[stage_col]]),
+      age_cov   = as.numeric(.data[[age_col]]),
+      sex_cov   = as.factor(.data[[sex_col]])
+    ) %>%
+    filter(!is.na(stage_cov), !is.na(age_cov), !is.na(sex_cov))
+  adj_models <- list(
+    IGF1R_x_Platinum      = coxph(Surv(os_months, os_event) ~ IGF1R_z * is_platinum + stage_cov + age_cov + sex_cov, data = tcga_adj),
+    Plasticity_x_Platinum = coxph(Surv(os_months, os_event) ~ plast_z * is_platinum + stage_cov + age_cov + sex_cov, data = tcga_adj),
+    ERBB2_x_Platinum      = coxph(Surv(os_months, os_event) ~ ERBB2_z * is_platinum + stage_cov + age_cov + sex_cov, data = tcga_adj)
+  )
+  cat(sprintf("=== TCGA-BLCA strict platinum interactions adjusted for Stage + Age + Sex (n = %d) ===\n", nrow(tcga_adj)))
+  for (nm in names(adj_models)) {
+    sm <- summary(adj_models[[nm]])$coefficients
+    it <- grep(":is_platinum$", rownames(sm))[1]
+    ci <- summary(adj_models[[nm]])$conf.int[it, ]
+    cat(sprintf("  %s (adj): HR=%.2f (95%% CI %.2f-%.2f), z=%.3f, P=%.4g\n",
+                nm, unname(ci["exp(coef)"]), unname(ci["lower .95"]), unname(ci["upper .95"]),
+                unname(sm[it, "z"]), unname(sm[it, "Pr(>|z|)"])))
+  }
+}
 
 # ------------------------------------------------------------------------------
-# 4. GSE70691 neoadjuvant ddMVAC platinum cohort (n = 49: IGF1R Fig. 4c/i + plasticity Supp. Fig. 6c)
+# 4. GSE70691 perioperative MVAC platinum cohort (n = 49: 22 neoadjuvant +
+#    27 adjuvant; IGF1R Fig. 4c/i + plasticity Supp. Fig. 6c + arm-stratified Cox)
 # ------------------------------------------------------------------------------
-g706 <- read.csv(file.path(coh_dir, "GSE70691_ddMVAC_49.csv"), stringsAsFactors = FALSE) %>%
+g706 <- read.csv(file.path(coh_dir, "GSE70691_MVAC_49.csv"), stringsAsFactors = FALSE) %>%
   mutate(IGF1R_z = as.numeric(scale(IGF1R)), plast_z = as.numeric(scale(plasticity)))
 
 r_706_igf   <- cox_row_ci(coxph(Surv(os_months, os_event) ~ IGF1R_z, data = g706), "IGF1R_z")
 r_706_plast <- cox_row_ci(coxph(Surv(os_months, os_event) ~ plast_z, data = g706), "plast_z")
 p_706_km    <- km_logrank_p(g706$os_months, g706$os_event, g706$IGF1R)
-cat(sprintf("GSE70691 ddMVAC (n=%d): IGF1R HR=%.2f (P=%.4g, KM P=%.4g); Plasticity HR=%.2f (P=%.4g)\n",
+cat(sprintf("GSE70691 perioperative MVAC (n=%d): IGF1R HR=%.2f (P=%.4g, KM P=%.4g); Plasticity HR=%.2f (P=%.4g)\n",
             nrow(g706), r_706_igf$hr, r_706_igf$p, p_706_km, r_706_plast$hr, r_706_plast$p))
+
+# Arm-stratified Cox sensitivity (NAC-MVAC n = 22 vs adjuvant MVAC n = 27)
+arm_col_706 <- intersect(c("treatment", "arm"), colnames(g706))[1]
+if (!is.na(arm_col_706)) {
+  g706_nac <- g706 %>% filter(grepl("NAC|Pre", .data[[arm_col_706]], ignore.case = TRUE)) %>%
+    mutate(IGF1R_z = as.numeric(scale(IGF1R)))
+  g706_adj <- g706 %>% filter(grepl("Adj", .data[[arm_col_706]], ignore.case = TRUE)) %>%
+    mutate(IGF1R_z = as.numeric(scale(IGF1R)))
+  r_706_nac <- cox_row_ci(coxph(Surv(os_months, os_event) ~ IGF1R_z, data = g706_nac), "IGF1R_z")
+  r_706_adj <- cox_row_ci(coxph(Surv(os_months, os_event) ~ IGF1R_z, data = g706_adj), "IGF1R_z")
+  r_706_str <- cox_row_ci(coxph(as.formula(paste("Surv(os_months, os_event) ~ IGF1R_z + strata(", arm_col_706, ")")),
+                                data = g706), "IGF1R_z")
+  cat(sprintf("  GSE70691 arm sensitivity: NAC-MVAC (n=%d) HR=%.2f (P=%.4g); Adjuvant MVAC (n=%d) HR=%.2f (P=%.4g); Arm-stratified HR=%.2f (P=%.4g)\n",
+              nrow(g706_nac), r_706_nac$hr, r_706_nac$p,
+              nrow(g706_adj), r_706_adj$hr, r_706_adj$p,
+              r_706_str$hr, r_706_str$p))
+}
 
 z9_rows[["GSE70691"]] <- data.frame(
   cohort = "GSE70691", modality = "Platinum", n = nrow(g706),
-  endpoint = "Overall survival per s.d. IGF1R (Cox)",
+  endpoint = "Overall survival per s.d. IGF1R (Cox; perioperative MVAC: 22 NAC + 27 Adj)",
   effect = sprintf("HR=%.2f (%.2f-%.2f)", r_706_igf$hr, r_706_igf$lo, r_706_igf$hi),
   p_value = r_706_igf$p, z_resist = r_706_igf$z, stringsAsFactors = FALSE
 )
 
 # ------------------------------------------------------------------------------
-# 5. I-SPY2 anti-HER2 trial (GSE181574): scale predictors strictly AFTER arm subsetting
+# 5. I-SPY2 anti-HER2 trial (GSE181574): evaluate T-DM1/P (n = 52) and ALL 3
+#    HER2+ arms (n = 127: T-DM1/P, THP, TH Control) with uniform +hr_status +
+#    ERBB2_z (and +arm sensitivity); scale predictors strictly AFTER subsetting
 # ------------------------------------------------------------------------------
 ispy <- read.csv(file.path(coh_dir, "GSE181574_ISPY2_HER2pos.csv"), stringsAsFactors = FALSE)
 
-eval_ispy_subset <- function(sub_df, arm_label) {
+eval_ispy_subset <- function(sub_df, arm_label, include_arm_cov = FALSE) {
   sub_df <- sub_df %>%
     mutate(
       IGF1R_z = as.numeric(scale(IGF1R)),
@@ -193,26 +259,37 @@ eval_ispy_subset <- function(sub_df, arm_label) {
     f_adj <- glm(as.formula(paste("residual_disease ~", pred, "+ hr_status + ERBB2_z")), data = sub_df, family = binomial())
     ru <- glm_row_ci(f_un, pred)
     ra <- glm_row_ci(f_adj, pred)
+    aor_arm <- p_arm <- z_arm <- NA_real_
+    if (include_arm_cov && "arm" %in% colnames(sub_df) && length(unique(sub_df$arm)) > 1) {
+      f_arm <- glm(as.formula(paste("residual_disease ~", pred, "+ hr_status + ERBB2_z + arm")), data = sub_df, family = binomial())
+      r_arm <- glm_row_ci(f_arm, pred)
+      aor_arm <- r_arm$or; z_arm <- r_arm$z; p_arm <- r_arm$p
+    }
     out_rows[[pred]] <- data.frame(
       arm = arm_label, predictor = pred, n = nobs(f_adj),
       OR_unadj = ru$or, p_unadj = ru$p,
       aOR = ra$or, aOR_low = ra$lo, aOR_high = ra$hi, z_adj = ra$z, p_adj = ra$p,
+      aOR_plus_arm = aor_arm, z_plus_arm = z_arm, p_plus_arm = p_arm,
       stringsAsFactors = FALSE
     )
   }
   do.call(rbind, out_rows)
 }
 
-ispy_tdm1 <- eval_ispy_subset(ispy %>% filter(arm == "TDM1_Pertuzumab"), "T-DM1/P (n=52)")
-ispy_pert <- eval_ispy_subset(ispy %>% filter(arm %in% c("TDM1_Pertuzumab", "THP")), "Pertuzumab arms T-DM1/P+THP (n=96)")
-ispy_all  <- eval_ispy_subset(ispy, "All HER2+ arms incl. TH control (n=127)")
+ispy_tdm1 <- eval_ispy_subset(ispy %>% filter(arm %in% c("TDM1_Pertuzumab", "T-DM1/P")), "T-DM1/P (n=52)", include_arm_cov = FALSE)
+ispy_pert <- eval_ispy_subset(ispy %>% filter(arm %in% c("TDM1_Pertuzumab", "T-DM1/P", "THP")), "Pertuzumab arms T-DM1/P+THP (n=96)", include_arm_cov = TRUE)
+ispy_all  <- eval_ispy_subset(ispy, "All HER2+ arms incl. TH control (n=127)", include_arm_cov = TRUE)
 ispy_tab  <- bind_rows(ispy_tdm1, ispy_pert, ispy_all)
 write.csv(ispy_tab, file.path(output_dir, "ISPY2_GSE181574_all_models.csv"), row.names = FALSE)
 
-r_ispy <- ispy_tdm1 %>% filter(predictor == "IGF1R_z")
+# Primary 9-cohort summary uses ALL 3 HER2+ arms (n = 127, +ER/PR, ERBB2; Z = +2.923, P = 0.0035)
+r_ispy <- ispy_all %>% filter(predictor == "IGF1R_z")
+cat(sprintf("I-SPY2 all HER2+ (n=%d, +ER/PR, ERBB2): aOR=%.2f (%.2f-%.2f), Z=%.3f, P=%.4g (+arm sensitivity: aOR=%.2f, P=%.4g)\n",
+            r_ispy$n, r_ispy$aOR, r_ispy$aOR_low, r_ispy$aOR_high, r_ispy$z_adj, r_ispy$p_adj,
+            r_ispy$aOR_plus_arm, r_ispy$p_plus_arm))
 z9_rows[["ISPY2"]] <- data.frame(
   cohort = "I-SPY2", modality = "Anti-HER2", n = r_ispy$n,
-  endpoint = "Residual disease per s.d. IGF1R (+ER/PR, ERBB2)",
+  endpoint = "Residual disease per s.d. IGF1R (all HER2+ arms; +ER/PR, ERBB2)",
   effect = sprintf("aOR=%.2f (%.2f-%.2f)", r_ispy$aOR, r_ispy$aOR_low, r_ispy$aOR_high),
   p_value = r_ispy$p_adj, z_resist = r_ispy$z_adj, stringsAsFactors = FALSE
 )
@@ -260,7 +337,8 @@ z9_rows[["NCT02326974"]] <- data.frame(
   p_value = wt_243$p.value, z_resist = p_to_signed_z(wt_243$p.value, d_243), stringsAsFactors = FALSE
 )
 
-# GSE114082 (n = 17 paired trastuzumab biopsies: IGF1 ligand induction & ERBB2 suppression; Fig. 4h-i)
+# GSE114082 (n = 17 paired trastuzumab biopsies: IGF1 ligand induction, ERBB2
+# suppression, and IGF1R receptor check; Fig. 4h-i)
 g114 <- read.csv(file.path(coh_dir, "GSE114082_trastuzumab_17pairs.csv"), stringsAsFactors = FALSE)
 wt_114_igf1  <- wilcox.test(g114$IGF1_post, g114$IGF1_pre, paired = TRUE)
 d_114_igf1   <- median(g114$IGF1_post - g114$IGF1_pre)
@@ -270,9 +348,14 @@ if (all(c("ERBB2_post", "ERBB2_pre") %in% colnames(g114))) {
               nrow(g114), d_114_igf1, wt_114_igf1$p.value,
               median(g114$ERBB2_post - g114$ERBB2_pre), wt_114_erbb2$p.value))
 }
+if (all(c("IGF1R_post", "IGF1R_pre") %in% colnames(g114))) {
+  wt_114_igf1r <- wilcox.test(g114$IGF1R_post, g114$IGF1R_pre, paired = TRUE)
+  cat(sprintf("GSE114082 paired IGF1R receptor (n=%d): Delta=%.2f (P=%.3f, unchanged)\n",
+              nrow(g114), median(g114$IGF1R_post - g114$IGF1R_pre), wt_114_igf1r$p.value))
+}
 z9_rows[["GSE114082"]] <- data.frame(
-  cohort = "GSE114082", modality = "Anti-HER2", n = nrow(g114),
-  endpoint = "Paired Post vs Pre IGF1 ligand induction (Wilcoxon)",
+  cohort = "GSE114082 (IGF1)", modality = "Anti-HER2", n = nrow(g114),
+  endpoint = "Paired Post vs Pre IGF1 ligand induction (Wilcoxon; IGF1R receptor P=0.85)",
   effect = sprintf("Delta=%.2f", d_114_igf1),
   p_value = wt_114_igf1$p.value, z_resist = p_to_signed_z(wt_114_igf1$p.value, d_114_igf1),
   stringsAsFactors = FALSE

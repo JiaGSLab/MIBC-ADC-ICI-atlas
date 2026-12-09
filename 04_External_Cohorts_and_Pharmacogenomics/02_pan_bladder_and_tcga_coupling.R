@@ -3,8 +3,9 @@
 # ==============================================================================
 # 02_pan_bladder_and_tcga_coupling.R
 # Cross-cohort transcriptional coupling of plasticity/MP4/MP9 with ERBB2, IGF1R,
-# PAPPA, and MMP2 across 5 independent bladder cancer cohorts (n = 1,448) and
-# 10 TCGA epithelial cancers (n = 4,451) with raw + ESTIMATE purity-adjusted
+# PAPPA, and MMP2 across 5 independent bladder cancer cohorts (n = 1,447, with
+# GSE176307 deduplicated by unique patient to n = 89) and 11 TCGA epithelial
+# cancers (n = 4,935, including LUSC n = 484) with raw + ESTIMATE purity-adjusted
 # Spearman correlations (and 95% bootstrap CIs), plus external bladder snRNA-seq
 # replication (GSE169379: n = 25 malignant; n = 17 paired niche log2FC).
 # Manuscript mapping: Fig. 3h; Supplementary Fig. 3h-i; Supplementary Fig. 5b,h
@@ -25,7 +26,7 @@ set.seed(123)
 # 0. Paths and parameters
 # ------------------------------------------------------------------------------
 blca5_dir   <- "data/Public_Cohorts/Five_Bladder_Cohorts"
-tcga10_dir  <- "data/Public_Cohorts/TCGA_10_Epithelial_Cancers"
+tcga11_dir  <- "data/Public_Cohorts/TCGA_11_Epithelial_Cancers"
 gse169_fp   <- "data/Public_Cohorts/GSE169379_snRNAseq/GSE169379_annotated.qs"
 mp_genes_fp <- "results/01_scRNAseq/malignant_plasticity/consensus_MP10_top30_genes.csv"
 output_dir  <- "results/04_External_Cohorts/pan_bladder_tcga_and_snRNA"
@@ -34,9 +35,9 @@ dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 n_boot          <- 2000
 bladder_cohorts <- c("TCGA-BLCA", "IMvigor210", "GSE32894", "GSE87304", "GSE176307")
 
-# Exact 10 TCGA epithelial cancers matching Source Data S3i_PanTCGA_10Cancers (n = 4,451)
-tcga10_cohorts <- c(
-  "BLCA", "BRCA", "STAD", "ESCA", "LUAD",
+# Exact 11 TCGA epithelial cancers matching Source Data S3i_PanTCGA_11Cancers (n = 4,935)
+tcga11_cohorts <- c(
+  "BLCA", "BRCA", "STAD", "ESCA", "LUAD", "LUSC",
   "COAD", "UCEC", "CESC", "OV",   "HNSC"
 )
 
@@ -108,28 +109,37 @@ eval_bulk_cohort <- function(expr_mat, purity_vec, cohort_name, n_boot = 2000) {
 }
 
 # ------------------------------------------------------------------------------
-# 2. Five independent bladder cancer bulk cohorts (n = 1,448)
+# 2. Five independent bladder cancer bulk cohorts (n = 1,447; GSE176307
+#    deduplicated to n = 89 unique patients with RNA-seq)
 # ------------------------------------------------------------------------------
 blca5_res <- lapply(bladder_cohorts, function(coh) {
-  obj <- readRDS(file.path(blca5_dir, paste0(coh, "_expr_and_ESTIMATE.rds")))
-  eval_bulk_cohort(obj$expr_log2, obj$estimate_purity, coh, n_boot = n_boot)
+  obj      <- readRDS(file.path(blca5_dir, paste0(coh, "_expr_and_ESTIMATE.rds")))
+  expr_mat <- obj$expr_log2
+  pur_vec  <- obj$estimate_purity
+  if (coh == "GSE176307") {
+    pt_ids   <- if (!is.null(obj$patient_id)) obj$patient_id else colnames(expr_mat)
+    keep     <- !duplicated(pt_ids)
+    expr_mat <- expr_mat[, keep, drop = FALSE]
+    if (!is.null(pur_vec)) pur_vec <- pur_vec[keep]
+  }
+  eval_bulk_cohort(expr_mat, pur_vec, coh, n_boot = n_boot)
 })
 blca5_df <- do.call(rbind, blca5_res)
-write.csv(blca5_df, file.path(output_dir, "five_bladder_cohorts_coupling_1448.csv"), row.names = FALSE)
-cat("=== Five bladder cancer cohorts (n = 1,448) ===\n")
+write.csv(blca5_df, file.path(output_dir, "five_bladder_cohorts_coupling_1447.csv"), row.names = FALSE)
+cat("=== Five bladder cancer cohorts (n = 1,447) ===\n")
 print(blca5_df %>% filter(pair %in% c("Plasticity_vs_ERBB2", "MP9_vs_ERBB2", "MP4_vs_IGF1R")))
 
 # ------------------------------------------------------------------------------
-# 3. Ten TCGA epithelial cancers (n = 4,451)
+# 3. Eleven TCGA epithelial cancers (n = 4,935; includes LUSC n = 484)
 # ------------------------------------------------------------------------------
-tcga10_res <- lapply(tcga10_cohorts, function(ct) {
-  obj <- readRDS(file.path(tcga10_dir, paste0("TCGA_", ct, "_expr_and_ESTIMATE.rds")))
+tcga11_res <- lapply(tcga11_cohorts, function(ct) {
+  obj <- readRDS(file.path(tcga11_dir, paste0("TCGA_", ct, "_expr_and_ESTIMATE.rds")))
   eval_bulk_cohort(obj$expr_log2, obj$estimate_purity, paste0("TCGA-", ct), n_boot = n_boot)
 })
-tcga10_df <- do.call(rbind, tcga10_res)
-write.csv(tcga10_df, file.path(output_dir, "tcga_10_epithelial_cancers_4451.csv"), row.names = FALSE)
-cat("\n=== Ten TCGA epithelial cancers (n = 4,451): Plasticity vs ERBB2 ===\n")
-print(tcga10_df %>% filter(pair == "Plasticity_vs_ERBB2"))
+tcga11_df <- do.call(rbind, tcga11_res)
+write.csv(tcga11_df, file.path(output_dir, "tcga_11_epithelial_cancers_4935.csv"), row.names = FALSE)
+cat("\n=== Eleven TCGA epithelial cancers (n = 4,935): Plasticity vs ERBB2 ===\n")
+print(tcga11_df %>% filter(pair == "Plasticity_vs_ERBB2"))
 
 # ------------------------------------------------------------------------------
 # 4. External bladder cancer snRNA-seq replication (GSE169379)

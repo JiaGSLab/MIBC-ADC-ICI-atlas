@@ -4,10 +4,11 @@
 # 01_depmap_prism_gdsc2_ccle_analysis.R
 # Stroma-free pharmacogenomic validation across human cancer cell lines:
 #   - DepMap bladder expression (n = 37) & CRISPR Chronos dependency (n = 34)
-#   - PRISM linsitinib viability (bladder n = 24; 4 stratified epithelial lineages n = 95)
-#   - GDSC2 IGF1R-3801 (n = 86) & cisplatin (n = 92; bladder n = 16) ln(IC50)
-#   - Epithelial CCLE RPPA HER2 (n = 624; bladder n = 24), IRS1 (n = 563) &
-#     pAKT Thr308 (n = 117) / Ser473 (n = 563) against plasticity / MP4
+#   - PRISM linsitinib viability in bladder cancer cell lines (n = 24 vs MP4)
+#   - Histology-pure urothelial & squamous GDSC2 IGF1R-3801 (n = 58 vs MP4) &
+#     cisplatin (n = 62 vs plasticity; bladder n = 16) ln(IC50)
+#   - Unified 16-lineage true carcinoma CCLE RPPA (n = 565; bladder n = 24):
+#     HER2, IRS1, pAKT Thr308 & pAKT Ser473 against plasticity (MP4 - MP9)
 # Manuscript mapping: Fig. 2g-h; Fig. 3g; Supplementary Fig. 6f
 # ==============================================================================
 
@@ -28,24 +29,27 @@ dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
 n_boot <- 2000
 
-# Exact 4 stratified epithelial lineages (excludes Lung adenocarcinoma/SCLC & Skin melanoma)
-stratified_lineages <- c(
+# Unified 16 true carcinoma/epithelial lineages (excludes Skin melanoma & Pleura
+# mesothelioma, includes Cervix; n = 565 with CCLE RPPA across HER2, IRS1,
+# pAKT Thr308 and pAKT Ser473)
+carcinoma_16_lineages <- c(
   "Bladder/Urinary Tract",
   "Head and Neck",
   "Esophagus/Stomach",
-  "Cervix"
+  "Cervix",
+  "Breast",
+  "Lung",
+  "Bowel",
+  "Ovary/Fallopian Tube",
+  "Uterus",
+  "Prostate",
+  "Pancreas",
+  "Kidney",
+  "Liver",
+  "Biliary Tract",
+  "Thyroid",
+  "Ampulla of Vater"
 )
-
-# Exact 17 epithelial lineages (Fig. 2h RPPA HER2, n = 624)
-epithelial_17_lineages <- c(
-  "Lung", "Esophagus/Stomach", "Bowel", "Skin", "Breast",
-  "Ovary/Fallopian Tube", "Pancreas", "Head and Neck", "Uterus",
-  "Bladder/Urinary Tract", "Kidney", "Liver", "Thyroid",
-  "Pleura", "Prostate", "Biliary Tract", "Ampulla of Vater"
-)
-
-# Exact 15 carcinoma lineages (excludes Skin, Pleura, Ampulla of Vater; Fig. 3g RPPA IRS1 & pAKT S473, n = 563)
-carcinoma_15_lineages <- setdiff(epithelial_17_lineages, c("Skin", "Pleura", "Ampulla of Vater"))
 
 # ------------------------------------------------------------------------------
 # 1. Helper functions: bulk MP scoring and Spearman correlation with 95% CI
@@ -98,17 +102,17 @@ cell_df <- data.frame(
   stringsAsFactors = FALSE
 ) %>%
   mutate(plasticity = MP4 - MP9) %>%
-  left_join(meta_ccle %>% select(ModelID, OncotreeLineage, OncotreePrimaryDisease,
-                                 any_of("is_Epithelial")), by = "ModelID")
+  left_join(meta_ccle %>% select(ModelID, OncotreeLineage, OncotreePrimaryDisease),
+            by = "ModelID") %>%
+  mutate(
+    is_Epithelial = OncotreeLineage %in% carcinoma_16_lineages,
+    is_Urothelial_Squamous = OncotreeLineage == "Bladder/Urinary Tract" |
+      grepl("Squamous", OncotreePrimaryDisease, ignore.case = TRUE)
+  )
 
-if (!"is_Epithelial" %in% colnames(cell_df)) {
-  cell_df$is_Epithelial <- cell_df$OncotreeLineage %in% epithelial_17_lineages
-}
-
-bladder_df <- cell_df %>% filter(OncotreeLineage == "Bladder/Urinary Tract")
-strat_df   <- cell_df %>% filter(OncotreeLineage %in% stratified_lineages)
-ep_df      <- cell_df %>% filter(as.logical(is_Epithelial))
-carc_df    <- cell_df %>% filter(OncotreeLineage %in% carcinoma_15_lineages)
+bladder_df   <- cell_df %>% filter(OncotreeLineage == "Bladder/Urinary Tract")
+uro_squam_df <- cell_df %>% filter(is_Urothelial_Squamous)
+carc_df      <- cell_df %>% filter(is_Epithelial)
 
 res_list <- list()
 
@@ -146,56 +150,48 @@ res_list[["crispr_blca_IGF1R"]] <- spearman_with_ci(
 )
 
 # ------------------------------------------------------------------------------
-# 4. PRISM linsitinib and GDSC2 IGF1R-3801 / cisplatin drug sensitivity
+# 4. PRISM linsitinib (bladder only, n = 24) and histology-pure urothelial /
+#    squamous GDSC2 IGF1R-3801 (n = 58) & cisplatin (n = 62; bladder n = 16)
 # ------------------------------------------------------------------------------
 prism_df <- read.csv(file.path(data_dir, "PRISM_linsitinib_viability.csv"), stringsAsFactors = FALSE)
 bl_pr    <- inner_join(bladder_df, prism_df, by = "ModelID")
-st_pr    <- inner_join(strat_df,   prism_df, by = "ModelID")
 
 res_list[["prism_blca_linsitinib"]] <- spearman_with_ci(
   bl_pr$MP4, bl_pr$linsitinib_log2fc,
-  "PRISM Bladder: MP4 vs Linsitinib viability", n_boot
-)
-res_list[["prism_strat_linsitinib"]] <- spearman_with_ci(
-  st_pr$MP4, st_pr$linsitinib_log2fc,
-  "PRISM Stratified Epithelial (4 lineages): MP4 vs Linsitinib viability", n_boot
+  "PRISM Bladder (n=24): MP4 vs Linsitinib viability", n_boot
 )
 
 gdsc_df <- read.csv(file.path(data_dir, "GDSC2_IGF1R3801_Cisplatin_lnIC50.csv"), stringsAsFactors = FALSE)
-st_igf  <- inner_join(strat_df,   gdsc_df %>% filter(drug == "IGF1R_3801"), by = "ModelID")
-st_cis  <- inner_join(strat_df,   gdsc_df %>% filter(drug == "Cisplatin"),  by = "ModelID")
-bl_cis  <- inner_join(bladder_df, gdsc_df %>% filter(drug == "Cisplatin"),  by = "ModelID")
+us_igf  <- inner_join(uro_squam_df, gdsc_df %>% filter(drug == "IGF1R_3801"), by = "ModelID")
+us_cis  <- inner_join(uro_squam_df, gdsc_df %>% filter(drug == "Cisplatin"),  by = "ModelID")
+bl_cis  <- inner_join(bladder_df,   gdsc_df %>% filter(drug == "Cisplatin"),  by = "ModelID")
 
 res_list[["gdsc2_igf1r3801"]] <- spearman_with_ci(
-  st_igf$MP4, st_igf$ln_IC50,
-  "GDSC2 Stratified Epithelial (4 lineages): MP4 vs IGF1R-3801 ln(IC50)", n_boot
+  us_igf$MP4, us_igf$ln_IC50,
+  "GDSC2 Urothelial/Squamous (n=58): MP4 vs IGF1R-3801 ln(IC50)", n_boot
 )
-res_list[["gdsc2_cisplatin_strat"]] <- spearman_with_ci(
-  st_cis$plasticity, st_cis$ln_IC50,
-  "GDSC2 Stratified Epithelial (4 lineages): Plasticity vs Cisplatin ln(IC50)", n_boot
+res_list[["gdsc2_cisplatin_uro_squam"]] <- spearman_with_ci(
+  us_cis$plasticity, us_cis$ln_IC50,
+  "GDSC2 Urothelial/Squamous (n=62): Plasticity vs Cisplatin ln(IC50)", n_boot
 )
 res_list[["gdsc2_cisplatin_blca"]] <- spearman_with_ci(
   bl_cis$plasticity, bl_cis$ln_IC50,
-  "GDSC2 Bladder: Plasticity vs Cisplatin ln(IC50)", n_boot
+  "GDSC2 Bladder (n=16): Plasticity vs Cisplatin ln(IC50)", n_boot
 )
 
 # ------------------------------------------------------------------------------
-# 5. Epithelial CCLE RPPA protein / phosphoprotein validation (Fig. 2h, Fig. 3g)
-#    Uses Plasticity (MP4 - MP9) across exact cohort denominators:
-#      - 17 epithelial lineages (n = 624) for HER2 protein (Fig. 2h)
-#      - 15 carcinoma lineages (n = 563) for IRS1 & pAKT Ser473 (Fig. 3g)
-#      - 4 stratified epithelial lineages (n = 117) for pAKT Thr308 (Fig. 3g)
+# 5. Unified 16-lineage carcinoma CCLE RPPA protein / phosphoprotein validation
+#    (Fig. 2h, Fig. 3g): all 4 proteins (HER2, IRS1, Akt_pT308, Akt_pS473)
+#    evaluated against Plasticity (MP4 - MP9) in the same n = 565 denominator
 # ------------------------------------------------------------------------------
 rppa_df   <- read.csv(file.path(data_dir, "CCLE_RPPA_20180123.csv"),
                       row.names = 1, check.names = FALSE)
-ep_rppa   <- ep_df      %>% filter(ModelID %in% rownames(rppa_df))
 carc_rppa <- carc_df    %>% filter(ModelID %in% rownames(rppa_df))
-st_rppa   <- strat_df   %>% filter(ModelID %in% rownames(rppa_df))
 bl_rppa   <- bladder_df %>% filter(ModelID %in% rownames(rppa_df))
 
-res_list[["rppa_ep_HER2"]] <- spearman_with_ci(
-  ep_rppa$plasticity, rppa_df[ep_rppa$ModelID, "HER2"],
-  "CCLE RPPA Pan-Epithelial (17 lineages, n=624): Plasticity vs HER2 protein", n_boot
+res_list[["rppa_carc_HER2"]] <- spearman_with_ci(
+  carc_rppa$plasticity, rppa_df[carc_rppa$ModelID, "HER2"],
+  "CCLE RPPA Carcinoma (16 lineages, n=565): Plasticity vs HER2 protein", n_boot
 )
 res_list[["rppa_blca_HER2"]] <- spearman_with_ci(
   bl_rppa$plasticity, rppa_df[bl_rppa$ModelID, "HER2"],
@@ -203,18 +199,18 @@ res_list[["rppa_blca_HER2"]] <- spearman_with_ci(
 )
 res_list[["rppa_carc_Plasticity_IRS1"]] <- spearman_with_ci(
   carc_rppa$plasticity, rppa_df[carc_rppa$ModelID, "IRS1"],
-  "CCLE RPPA Carcinoma (15 lineages, n=563): Plasticity vs IRS1 protein", n_boot
+  "CCLE RPPA Carcinoma (16 lineages, n=565): Plasticity vs IRS1 protein", n_boot
 )
-res_list[["rppa_strat_Plasticity_pAKT_T308"]] <- spearman_with_ci(
-  st_rppa$plasticity, rppa_df[st_rppa$ModelID, "Akt_pT308"],
-  "CCLE RPPA Stratified Epithelial (4 lineages, n=117): Plasticity vs pAKT Thr308", n_boot
+res_list[["rppa_carc_Plasticity_pAKT_T308"]] <- spearman_with_ci(
+  carc_rppa$plasticity, rppa_df[carc_rppa$ModelID, "Akt_pT308"],
+  "CCLE RPPA Carcinoma (16 lineages, n=565): Plasticity vs pAKT Thr308", n_boot
 )
 res_list[["rppa_carc_Plasticity_pAKT_S473"]] <- spearman_with_ci(
   carc_rppa$plasticity, rppa_df[carc_rppa$ModelID, "Akt_pS473"],
-  "CCLE RPPA Carcinoma (15 lineages, n=563): Plasticity vs pAKT Ser473", n_boot
+  "CCLE RPPA Carcinoma (16 lineages, n=565): Plasticity vs pAKT Ser473", n_boot
 )
 
 summary_all <- do.call(rbind, res_list)
 write.csv(summary_all, file.path(output_dir, "pharmacogenomics_spearman_summary.csv"), row.names = FALSE)
 print(summary_all)
-cat("Completed DepMap, PRISM, GDSC2 and epithelial CCLE RPPA analyses.\n")
+cat("Completed DepMap, PRISM, GDSC2 and unified 16-lineage carcinoma CCLE RPPA analyses.\n")
