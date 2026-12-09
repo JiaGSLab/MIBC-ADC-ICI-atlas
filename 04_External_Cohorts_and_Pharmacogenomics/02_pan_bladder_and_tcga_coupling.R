@@ -1,53 +1,70 @@
 #!/usr/bin/env Rscript
 
-# ============================================================
+# ==============================================================================
 # 02_pan_bladder_and_tcga_coupling.R
-# 跨队列可塑性–ERBB2 与 MP4–IGF1R/PAPPA/MMP2 偶联验证:
-# 5 个独立膀胱癌转录组队列 (n = 1,448) + 10 个 TCGA 上皮癌 (n = 4,451) +
-# ESTIMATE 肿瘤纯度偏相关校正 + 外部膀胱癌 snRNA-seq (GSE169379, n = 25 / n = 17)
-# 对应论文: Results 3–4, Fig. 2j, Fig. 3f, Supplementary Fig. 3h–i, Supplementary Fig. 4c
-# Author: Wenhui Chen
-# ============================================================
+# Cross-cohort transcriptional coupling of plasticity/MP4/MP9 with ERBB2, IGF1R,
+# PAPPA, and MMP2 across 5 independent bladder cancer cohorts (n = 1,448) and
+# 10 TCGA epithelial cancers (n = 4,451) with raw + ESTIMATE purity-adjusted
+# Spearman correlations (and 95% bootstrap CIs), plus external bladder snRNA-seq
+# replication (GSE169379: n = 25 malignant; n = 17 paired niche log2FC).
+# Manuscript mapping: Fig. 3h; Supplementary Fig. 3h-i; Supplementary Fig. 5b,h
+# ==============================================================================
 
 suppressPackageStartupMessages({
   library(Seurat)
   library(UCell)
   library(ppcor)
   library(dplyr)
+  library(tidyr)
   library(qs2)
 })
 
 set.seed(123)
 
-# -----------------------------
-# 0. 路径与参数设置
-# -----------------------------
-blca5_dir   <- "data/Public_Cohorts/Five_Bladder_Cohorts"      # TCGA-BLCA, IMvigor210, GSE32894, GSE87304, GSE176307
+# ------------------------------------------------------------------------------
+# 0. Paths and parameters
+# ------------------------------------------------------------------------------
+blca5_dir   <- "data/Public_Cohorts/Five_Bladder_Cohorts"
 tcga10_dir  <- "data/Public_Cohorts/TCGA_10_Epithelial_Cancers"
 gse169_fp   <- "data/Public_Cohorts/GSE169379_snRNAseq/GSE169379_annotated.qs"
 mp_genes_fp <- "results/01_scRNAseq/malignant_plasticity/consensus_MP10_top30_genes.csv"
 output_dir  <- "results/04_External_Cohorts/pan_bladder_tcga_and_snRNA"
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
+n_boot          <- 2000
 bladder_cohorts <- c("TCGA-BLCA", "IMvigor210", "GSE32894", "GSE87304", "GSE176307")
-tcga10_cohorts  <- c("BLCA", "HNSC", "CESC", "LUSC", "ESCA",
-                     "BRCA", "LUAD", "PRAD", "STAD", "COAD")
 
-mp_df   <- read.csv(mp_genes_fp, stringsAsFactors = FALSE)
-mp_list <- split(mp_df$gene, mp_df$mp_name)
+# Exact 10 TCGA epithelial cancers matching Source Data S3i_PanTCGA_10Cancers (n = 4,451)
+tcga10_cohorts <- c(
+  "BLCA", "BRCA", "STAD", "ESCA", "LUAD",
+  "COAD", "UCEC", "CESC", "OV",   "HNSC"
+)
 
-# -----------------------------
-# 1. 辅助函数: 计算批量队列 MP4/MP9 可塑性及未校正/ESTIMATE 纯度偏相关
-# -----------------------------
-eval_bulk_cohort <- function(expr_mat, purity_vec, cohort_name) {
-  g4 <- intersect(mp_list$MP4, rownames(expr_mat))
-  g9 <- intersect(mp_list$MP9, rownames(expr_mat))
-  mp4 <- colMeans(t(scale(t(expr_mat[g4, , drop = FALSE]))), na.rm = TRUE)
-  mp9 <- colMeans(t(scale(t(expr_mat[g9, , drop = FALSE]))), na.rm = TRUE)
+mp_df      <- read.csv(mp_genes_fp, stringsAsFactors = FALSE)
+mp_key_col <- if ("MP_id" %in% colnames(mp_df)) "MP_id" else "mp_name"
+mp_list    <- split(mp_df$gene, mp_df[[mp_key_col]])
+
+# ------------------------------------------------------------------------------
+# 1. Helper: bulk MP4/MP9/plasticity raw & purity-adjusted Spearman + 95% CIs
+# ------------------------------------------------------------------------------
+boot_spearman_ci <- function(x, y, n_boot = 2000) {
+  br <- replicate(n_boot, {
+    idx <- sample.int(length(x), replace = TRUE)
+    suppressWarnings(cor(x[idx], y[idx], method = "spearman"))
+  })
+  quantile(br, probs = c(0.025, 0.975), na.rm = TRUE)
+}
+
+eval_bulk_cohort <- function(expr_mat, purity_vec, cohort_name, n_boot = 2000) {
+  g4    <- intersect(mp_list$MP4, rownames(expr_mat))
+  g9    <- intersect(mp_list$MP9, rownames(expr_mat))
+  mp4   <- colMeans(t(scale(t(expr_mat[g4, , drop = FALSE]))), na.rm = TRUE)
+  mp9   <- colMeans(t(scale(t(expr_mat[g9, , drop = FALSE]))), na.rm = TRUE)
   plast <- mp4 - mp9
 
   pairs_to_test <- list(
     list(name = "Plasticity_vs_ERBB2", x = plast, y = as.numeric(expr_mat["ERBB2", ])),
+    list(name = "MP9_vs_ERBB2",        x = mp9,   y = as.numeric(expr_mat["ERBB2", ])),
     list(name = "MP4_vs_IGF1R",        x = mp4,   y = as.numeric(expr_mat["IGF1R", ])),
     list(name = "MP4_vs_PAPPA",        x = mp4,   y = if ("PAPPA" %in% rownames(expr_mat)) as.numeric(expr_mat["PAPPA", ]) else NA),
     list(name = "MP4_vs_MMP2",         x = mp4,   y = if ("MMP2"  %in% rownames(expr_mat)) as.numeric(expr_mat["MMP2",  ]) else NA)
@@ -56,59 +73,77 @@ eval_bulk_cohort <- function(expr_mat, purity_vec, cohort_name) {
   rows <- list()
   for (pr in pairs_to_test) {
     if (all(is.na(pr$y))) next
-    ok <- complete.cases(pr$x, pr$y, purity_vec)
-    ct <- cor.test(pr$x[ok], pr$y[ok], method = "spearman", exact = FALSE)
-    # 使用 ppcor::pcor.test 控制 ESTIMATE 肿瘤纯度，排除基质混杂效应
-    pc <- ppcor::pcor.test(pr$x[ok], pr$y[ok], purity_vec[ok], method = "spearman")
+
+    # Unadjusted Spearman computed on all samples with non-missing x and y (no purity drop)
+    ok_raw <- complete.cases(pr$x, pr$y)
+    ct     <- suppressWarnings(cor.test(pr$x[ok_raw], pr$y[ok_raw], method = "spearman", exact = FALSE))
+    ci_raw <- boot_spearman_ci(pr$x[ok_raw], pr$y[ok_raw], n_boot = n_boot)
+
+    # ESTIMATE tumour-purity-adjusted Spearman partial correlation
+    ok_pur <- complete.cases(pr$x, pr$y, purity_vec)
+    if (sum(ok_pur) >= 10) {
+      pc <- ppcor::pcor.test(pr$x[ok_pur], pr$y[ok_pur], purity_vec[ok_pur], method = "spearman")
+      rho_pur <- pc$estimate
+      p_pur   <- pc$p.value
+    } else {
+      rho_pur <- NA_real_
+      p_pur   <- NA_real_
+    }
+
     rows[[pr$name]] <- data.frame(
       cohort      = cohort_name,
       pair        = pr$name,
-      n           = sum(ok),
+      n_raw       = sum(ok_raw),
       rho_raw     = unname(ct$estimate),
+      ci95_low    = unname(ci_raw[1]),
+      ci95_high   = unname(ci_raw[2]),
       p_raw       = ct$p.value,
-      rho_purity  = pc$estimate,
-      p_purity    = pc$p.value,
+      n_purity    = sum(ok_pur),
+      rho_purity  = rho_pur,
+      p_purity    = p_pur,
       stringsAsFactors = FALSE
     )
   }
   do.call(rbind, rows)
 }
 
-# -----------------------------
-# 2. 五大膀胱癌独立队列偶联验证 (共 n = 1,448)
-# -----------------------------
-blca5_res <- list()
-for (coh in bladder_cohorts) {
+# ------------------------------------------------------------------------------
+# 2. Five independent bladder cancer bulk cohorts (n = 1,448)
+# ------------------------------------------------------------------------------
+blca5_res <- lapply(bladder_cohorts, function(coh) {
   obj <- readRDS(file.path(blca5_dir, paste0(coh, "_expr_and_ESTIMATE.rds")))
-  blca5_res[[coh]] <- eval_bulk_cohort(obj$expr_log2, obj$estimate_purity, coh)
-}
+  eval_bulk_cohort(obj$expr_log2, obj$estimate_purity, coh, n_boot = n_boot)
+})
 blca5_df <- do.call(rbind, blca5_res)
 write.csv(blca5_df, file.path(output_dir, "five_bladder_cohorts_coupling_1448.csv"), row.names = FALSE)
-cat("=== 五大膀胱癌队列 (n = 1,448) 偶联验证 ===\n")
-print(blca5_df %>% filter(pair %in% c("Plasticity_vs_ERBB2", "MP4_vs_IGF1R")))
+cat("=== Five bladder cancer cohorts (n = 1,448) ===\n")
+print(blca5_df %>% filter(pair %in% c("Plasticity_vs_ERBB2", "MP9_vs_ERBB2", "MP4_vs_IGF1R")))
 
-# -----------------------------
-# 3. 十个 TCGA 上皮癌谱系特异性比较 (共 n = 4,451)
-# -----------------------------
-tcga10_res <- list()
-for (ct in tcga10_cohorts) {
+# ------------------------------------------------------------------------------
+# 3. Ten TCGA epithelial cancers (n = 4,451)
+# ------------------------------------------------------------------------------
+tcga10_res <- lapply(tcga10_cohorts, function(ct) {
   obj <- readRDS(file.path(tcga10_dir, paste0("TCGA_", ct, "_expr_and_ESTIMATE.rds")))
-  tcga10_res[[ct]] <- eval_bulk_cohort(obj$expr_log2, obj$estimate_purity, paste0("TCGA-", ct))
-}
+  eval_bulk_cohort(obj$expr_log2, obj$estimate_purity, paste0("TCGA-", ct), n_boot = n_boot)
+})
 tcga10_df <- do.call(rbind, tcga10_res)
 write.csv(tcga10_df, file.path(output_dir, "tcga_10_epithelial_cancers_4451.csv"), row.names = FALSE)
-cat("\n=== 十个 TCGA 上皮癌 (n = 4,451) Plasticity vs ERBB2 (含纯度校正) ===\n")
+cat("\n=== Ten TCGA epithelial cancers (n = 4,451): Plasticity vs ERBB2 ===\n")
 print(tcga10_df %>% filter(pair == "Plasticity_vs_ERBB2"))
 
-# -----------------------------
-# 4. 外部膀胱癌 snRNA-seq 验证 (GSE169379: 恶性细胞 MP4–IGF1R n = 25; 微环境配体蛋白酶配对 n = 17)
-# -----------------------------
+# ------------------------------------------------------------------------------
+# 4. External bladder cancer snRNA-seq replication (GSE169379)
+#    4A. Malignant MP4-IGF1R patient-level coupling (n = 25)
+#    4B. Paired stromal/myeloid vs endothelial log2 fold enrichment (n = 17)
+# ------------------------------------------------------------------------------
 if (file.exists(gse169_fp)) {
-  cat("\n正在运行外部膀胱癌 snRNA-seq (GSE169379) 复制验证...\n")
+  cat("\nRunning external bladder cancer snRNA-seq replication (GSE169379)...\n")
   gse <- qs_read(gse169_fp)
+  lin_col <- if ("compartment" %in% colnames(gse@meta.data)) "compartment" else "major_lineage"
+  gse$lin_use <- as.character(gse@meta.data[[lin_col]])
 
-  # 4A. 恶性核内 MP4–IGF1R 患者级关联 (n = 25)
-  gse_mal <- subset(gse, subset = major_lineage == "Malignant")
+  # 4A. Malignant nuclei (n = 25 patients)
+  gse_mal <- subset(gse, subset = lin_use == "Malignant")
   gse_mal <- AddModuleScore_UCell(gse_mal, features = mp_list[c("MP4", "MP9")], name = "")
   ex_mal  <- GetAssayData(gse_mal, layer = "data")
   gse_mal$IGF1R_expr <- as.numeric(ex_mal["IGF1R", ])
@@ -127,49 +162,61 @@ if (file.exists(gse169_fp)) {
     ) %>%
     filter(n_cells >= 20)
 
-  ct_igf <- cor.test(pt_mal$MP4, pt_mal$IGF1R, method = "spearman", exact = FALSE)
-  cat(sprintf("GSE169379 恶性细胞 (n = %d): MP4 vs IGF1R Spearman rho = %.3f, P = %.4g\n",
-              nrow(pt_mal), ct_igf$estimate, ct_igf$p.value))
+  ct_igf <- suppressWarnings(cor.test(pt_mal$MP4, pt_mal$IGF1R, method = "spearman", exact = FALSE))
+  ci_igf <- boot_spearman_ci(pt_mal$MP4, pt_mal$IGF1R, n_boot = n_boot)
+  cat(sprintf("GSE169379 malignant (n = %d): MP4 vs IGF1R rho = %.3f (95%% CI %.3f-%.3f), P = %.4g\n",
+              nrow(pt_mal), unname(ct_igf$estimate), ci_igf[1], ci_igf[2], ct_igf$p.value))
   write.csv(pt_mal, file.path(output_dir, "GSE169379_malignant_MP4_IGF1R_25pts.csv"), row.names = FALSE)
 
-  # 4B. 同一肿瘤内髓系 IGF1、成纤维细胞 PAPPA/MMP2 与内皮对照的配对比较 (n = 17 肿瘤)
-  ex_all <- GetAssayData(gse, layer = "data")
+  # 4B. Paired tumour-level pseudobulk CPM & log2 fold enrichment over Endothelial (n = 17; Supp. Fig. 5h)
+  cnt_all <- GetAssayData(gse, layer = "counts")
+  lib_sz  <- Matrix::colSums(cnt_all)
+  cpm_g   <- function(g) if (g %in% rownames(cnt_all)) as.numeric(cnt_all[g, ]) / pmax(lib_sz, 1) * 1e6 else rep(0, ncol(cnt_all))
+
   meta_l <- gse@meta.data %>%
     mutate(
-      IGF1  = as.numeric(ex_all["IGF1", ]),
-      PAPPA = as.numeric(ex_all["PAPPA", ]),
-      MMP2  = as.numeric(ex_all["MMP2", ])
+      IGF1_cpm  = cpm_g("IGF1"),
+      PAPPA_cpm = cpm_g("PAPPA"),
+      MMP2_cpm  = cpm_g("MMP2")
     ) %>%
-    filter(major_lineage %in% c("Myeloid", "Fibroblast", "Endothelial")) %>%
-    group_by(patient_id, major_lineage) %>%
+    filter(lin_use %in% c("Myeloid", "Fibroblast", "Endothelial")) %>%
+    group_by(patient_id, lin_use) %>%
     summarise(
-      n_cells = n(),
-      IGF1    = mean(IGF1),
-      PAPPA   = mean(PAPPA),
-      MMP2    = mean(MMP2),
-      .groups = "drop"
+      n_cells   = n(),
+      IGF1_cpm  = mean(IGF1_cpm),
+      PAPPA_cpm = mean(PAPPA_cpm),
+      MMP2_cpm  = mean(MMP2_cpm),
+      .groups   = "drop"
     ) %>%
     filter(n_cells >= 10)
 
-  # 筛选同时具有髓系、成纤维和内皮细胞的 17 例配对肿瘤
   pts_3 <- meta_l %>% group_by(patient_id) %>% filter(n() == 3) %>% pull(patient_id) %>% unique()
   paired_niche <- meta_l %>% filter(patient_id %in% pts_3)
 
-  wide_igf1  <- tidyr::pivot_wider(paired_niche %>% select(patient_id, major_lineage, IGF1),
-                                   names_from = major_lineage, values_from = IGF1)
-  wide_pappa <- tidyr::pivot_wider(paired_niche %>% select(patient_id, major_lineage, PAPPA),
-                                   names_from = major_lineage, values_from = PAPPA)
-  wide_mmp2  <- tidyr::pivot_wider(paired_niche %>% select(patient_id, major_lineage, MMP2),
-                                   names_from = major_lineage, values_from = MMP2)
+  w_igf1  <- pivot_wider(paired_niche %>% select(patient_id, lin_use, IGF1_cpm),  names_from = lin_use, values_from = IGF1_cpm)
+  w_pappa <- pivot_wider(paired_niche %>% select(patient_id, lin_use, PAPPA_cpm), names_from = lin_use, values_from = PAPPA_cpm)
+  w_mmp2  <- pivot_wider(paired_niche %>% select(patient_id, lin_use, MMP2_cpm),  names_from = lin_use, values_from = MMP2_cpm)
 
-  cat(sprintf("GSE169379 配对微环境 (n = %d): Myeloid vs Endothelial IGF1 P = %.4g\n",
-              nrow(wide_igf1), wilcox.test(wide_igf1$Myeloid, wide_igf1$Endothelial, paired = TRUE)$p.value))
-  cat(sprintf("GSE169379 配对微环境 (n = %d): Fibroblast vs Endothelial PAPPA P = %.4g\n",
-              nrow(wide_pappa), wilcox.test(wide_pappa$Fibroblast, wide_pappa$Endothelial, paired = TRUE)$p.value))
-  cat(sprintf("GSE169379 配对微环境 (n = %d): Fibroblast vs Endothelial MMP2 P = %.4g\n",
-              nrow(wide_mmp2), wilcox.test(wide_mmp2$Fibroblast, wide_mmp2$Endothelial, paired = TRUE)$p.value))
+  niche_fc <- data.frame(
+    patient_id             = w_igf1$patient_id,
+    log2FC_Myeloid_IGF1    = log2((w_igf1$Myeloid     + 1) / (w_igf1$Endothelial  + 1)),
+    log2FC_Fibro_PAPPA     = log2((w_pappa$Fibroblast + 1) / (w_pappa$Endothelial + 1)),
+    log2FC_Fibro_MMP2      = log2((w_mmp2$Fibroblast  + 1) / (w_mmp2$Endothelial  + 1)),
+    stringsAsFactors       = FALSE
+  )
 
-  write.csv(paired_niche, file.path(output_dir, "GSE169379_stromal_niche_17pts.csv"), row.names = FALSE)
+  cat(sprintf("GSE169379 paired niche (n = %d): Myeloid/Endo IGF1 median log2FC = %.2f, P = %.4g\n",
+              nrow(niche_fc), median(niche_fc$log2FC_Myeloid_IGF1),
+              wilcox.test(w_igf1$Myeloid, w_igf1$Endothelial, paired = TRUE)$p.value))
+  cat(sprintf("GSE169379 paired niche (n = %d): Fibro/Endo PAPPA median log2FC = %.2f, P = %.4g\n",
+              nrow(niche_fc), median(niche_fc$log2FC_Fibro_PAPPA),
+              wilcox.test(w_pappa$Fibroblast, w_pappa$Endothelial, paired = TRUE)$p.value))
+  cat(sprintf("GSE169379 paired niche (n = %d): Fibro/Endo MMP2 median log2FC = %.2f, P = %.4g\n",
+              nrow(niche_fc), median(niche_fc$log2FC_Fibro_MMP2),
+              wilcox.test(w_mmp2$Fibroblast, w_mmp2$Endothelial, paired = TRUE)$p.value))
+
+  write.csv(paired_niche, file.path(output_dir, "GSE169379_stromal_niche_17pts_cpm.csv"), row.names = FALSE)
+  write.csv(niche_fc,     file.path(output_dir, "GSE169379_stromal_niche_17pts_log2FC.csv"), row.names = FALSE)
 }
 
-cat("跨膀胱癌、泛癌及外部 snRNA-seq 验证全部完成!\n")
+cat("Completed pan-bladder, Pan-TCGA and GSE169379 snRNA-seq coupling analyses.\n")

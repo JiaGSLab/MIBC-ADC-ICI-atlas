@@ -1,12 +1,13 @@
 #!/usr/bin/env Rscript
 
-# ============================================================
+# ==============================================================================
 # 03_clinical_cohorts_survival_and_zscore.R
-# 9 个外部临床队列的治疗特异性验证 (免疫治疗 / 仅手术 / 铂类化疗 / 抗 HER2 临床试验)
-# 将各队列 IGF1R 轴方向性检验统计量统一转换为双侧标准 Z 值 (正值表示耐药，|Z| = 1.96 对应 alpha = 0.05)
-# 对应论文: Results 5, Fig. 4d–h, Supplementary Fig. 5e–g
-# Author: Wenhui Chen
-# ============================================================
+# Treatment-specificity validation across 9 independent clinical cohorts
+# (immunotherapy, surgery alone, platinum chemotherapy, and anti-HER2 trials),
+# harmonised to signed two-sided Z-scores (+Z = resistance/poor outcome;
+# |Z| = 1.96 corresponds to two-sided alpha = 0.05).
+# Manuscript mapping: Fig. 4a-i; Supplementary Fig. 6a-e,g
+# ==============================================================================
 
 suppressPackageStartupMessages({
   library(survival)
@@ -15,39 +16,62 @@ suppressPackageStartupMessages({
 
 set.seed(123)
 
-# -----------------------------
-# 0. 路径与参数设置
-# -----------------------------
+# ------------------------------------------------------------------------------
+# 0. Paths and helper functions
+# ------------------------------------------------------------------------------
 coh_dir    <- "data/Public_Cohorts/Nine_Clinical_Cohorts"
 output_dir <- "results/04_External_Cohorts/clinical_specificity"
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
-# 统一函数: 由双侧 P 值与耐药方向 (+1 耐药 / -1 敏感) 计算标准 Z 值
 p_to_signed_z <- function(p_val, direction_resist) {
   p_clip <- pmax(pmin(p_val, 1 - 1e-15), 1e-300)
   sign(direction_resist) * qnorm(1 - p_clip / 2)
 }
 
-z_rows <- list()
+cox_row_ci <- function(fit, term_name) {
+  co <- summary(fit)$coefficients[term_name, ]
+  ci <- summary(fit)$conf.int[term_name, ]
+  list(hr = unname(ci["exp(coef)"]), lo = unname(ci["lower .95"]), hi = unname(ci["upper .95"]),
+       z = unname(co["z"]), p = unname(co["Pr(>|z|)"]))
+}
 
-# -----------------------------
-# 1. IMvigor210 抗 PD-L1 尿路上皮癌队列 (n = 348 OS; n = 298 ORR 多因素校正)
-# -----------------------------
+glm_row_ci <- function(fit, term_name) {
+  co <- summary(fit)$coefficients[term_name, ]
+  est <- unname(co["Estimate"]); se <- unname(co["Std. Error"])
+  list(or = exp(est), lo = exp(est - 1.96 * se), hi = exp(est + 1.96 * se),
+       z = unname(co["z value"]), p = unname(co["Pr(>|z|)"]))
+}
+
+km_logrank_p <- function(time, event, score_vec) {
+  grp <- ifelse(score_vec >= median(score_vec, na.rm = TRUE), "High", "Low")
+  sd  <- survdiff(Surv(time, event) ~ grp)
+  pchisq(sd$chisq, df = 1, lower.tail = FALSE)
+}
+
+z9_rows <- list()
+
+# ------------------------------------------------------------------------------
+# 1. IMvigor210 anti-PD-L1 urothelial cancer cohort (n = 348 OS; n = 298 ORR)
+# ------------------------------------------------------------------------------
 imv <- read.csv(file.path(coh_dir, "IMvigor210_clinical_and_scores.csv"), stringsAsFactors = FALSE)
 imv$IGF1R_z <- as.numeric(scale(imv$IGF1R))
 imv$plast_z <- as.numeric(scale(imv$plasticity))
 
-# 总生存 Cox 模型 (n = 348)
 cox_imv_os <- coxph(Surv(os_months, os_event) ~ IGF1R_z, data = imv)
-s_imv_os   <- summary(cox_imv_os)$coefficients["IGF1R_z", ]
-z_rows[["IMvigor210_OS"]] <- data.frame(
-  cohort = "IMvigor210 (anti-PD-L1 OS)", class = "ICI", n = nrow(imv),
-  effect = sprintf("HR=%.2f", exp(s_imv_os["coef"])),
-  p_value = s_imv_os["Pr(>|z|)"], z_resist = s_imv_os["z"]
+r_imv      <- cox_row_ci(cox_imv_os, "IGF1R_z")
+p_imv_km   <- km_logrank_p(imv$os_months, imv$os_event, imv$IGF1R)
+cat(sprintf("IMvigor210 OS (n=%d): HR=%.2f (95%% CI %.2f-%.2f), P=%.4g, KM log-rank P=%.4g\n",
+            nrow(imv), r_imv$hr, r_imv$lo, r_imv$hi, r_imv$p, p_imv_km))
+
+z9_rows[["IMvigor210"]] <- data.frame(
+  cohort = "IMvigor210", modality = "Anti-PD-1/L1", n = nrow(imv),
+  endpoint = "Overall survival per s.d. IGF1R (Cox)",
+  effect = sprintf("HR=%.2f (%.2f-%.2f)", r_imv$hr, r_imv$lo, r_imv$hi),
+  p_value = r_imv$p, z_resist = r_imv$z, stringsAsFactors = FALSE
 )
 
-# 客观缓解渐进多因素 Logistic 回归 (n = 298, 逐步校正 PD-L1 IC, ECOG, Pan-F-TBRS, 免疫表型, TMB)
-imv_orr <- imv %>% filter(!is.na(non_responder))
+# Progressive multivariable non-response logistic models (n = 298; Supp. Fig. 6d)
+imv_orr <- imv %>% filter(!is.na(non_responder)) %>% mutate(IGF1R_z = as.numeric(scale(IGF1R)))
 step_formulas <- list(
   Unadjusted   = non_responder ~ IGF1R_z,
   Adj_PDL1     = non_responder ~ IGF1R_z + pdl1_ic,
@@ -56,147 +80,223 @@ step_formulas <- list(
   Adj_Pheno    = non_responder ~ IGF1R_z + pdl1_ic + ecog + pan_f_tbrs + immune_phenotype,
   Adj_Full_TMB = non_responder ~ IGF1R_z + pdl1_ic + ecog + pan_f_tbrs + immune_phenotype + log_tmb
 )
-imv_mv_list <- lapply(names(step_formulas), function(nm) {
+imv_mv_df <- do.call(rbind, lapply(names(step_formulas), function(nm) {
   fit <- glm(step_formulas[[nm]], data = imv_orr, family = binomial())
-  co  <- summary(fit)$coefficients["IGF1R_z", ]
-  data.frame(model = nm, n = nobs(fit), OR_per_SD = exp(co["Estimate"]),
-             z = co["z value"], p_value = co["Pr(>|z|)"])
-})
-imv_mv_df <- do.call(rbind, imv_mv_list)
+  rr  <- glm_row_ci(fit, "IGF1R_z")
+  data.frame(model = nm, n = nobs(fit), OR = rr$or, CI95_low = rr$lo, CI95_high = rr$hi,
+             z = rr$z, p_value = rr$p, stringsAsFactors = FALSE)
+}))
 write.csv(imv_mv_df, file.path(output_dir, "IMvigor210_progressive_multivariable_OR.csv"), row.names = FALSE)
 
-z_rows[["IMvigor210_ORR"]] <- data.frame(
-  cohort = "IMvigor210 (anti-PD-L1 non-response)", class = "ICI", n = nrow(imv_orr),
-  effect = sprintf("OR=%.2f", imv_mv_df$OR_per_SD[1]),
-  p_value = imv_mv_df$p_value[1], z_resist = imv_mv_df$z[1]
+# ------------------------------------------------------------------------------
+# 2. GSE176307 anti-PD-1/PD-L1 cohort (deduplicated n = 88 unique patients; Fig. 4i & Supp. Fig. 6e)
+# ------------------------------------------------------------------------------
+g176 <- read.csv(file.path(coh_dir, "GSE176307_clinical_and_scores.csv"), stringsAsFactors = FALSE) %>%
+  filter(!is.na(non_responder), !is.na(IGF1R)) %>%
+  distinct(sample_id, .keep_all = TRUE) %>%
+  mutate(IGF1R_z = as.numeric(scale(IGF1R)))
+
+fit_g176 <- glm(non_responder ~ IGF1R_z, data = g176, family = binomial())
+r_g176   <- glm_row_ci(fit_g176, "IGF1R_z")
+p_g176_mwu <- wilcox.test(g176$IGF1R[g176$non_responder == 1],
+                          g176$IGF1R[g176$non_responder == 0])$p.value
+cat(sprintf("GSE176307 deduplicated (n=%d): non-response OR=%.2f (%.2f-%.2f), Wald P=%.4g, MWU P=%.4g\n",
+            nrow(g176), r_g176$or, r_g176$lo, r_g176$hi, r_g176$p, p_g176_mwu))
+
+z9_rows[["GSE176307"]] <- data.frame(
+  cohort = "GSE176307", modality = "Anti-PD-1/L1", n = nrow(g176),
+  endpoint = "Non-response per s.d. IGF1R (Logistic; deduplicated n=88)",
+  effect = sprintf("OR=%.2f (%.2f-%.2f)", r_g176$or, r_g176$lo, r_g176$hi),
+  p_value = r_g176$p, z_resist = r_g176$z, stringsAsFactors = FALSE
 )
 
-# -----------------------------
-# 2. GSE176307 抗 PD-1/PD-L1 尿路上皮癌验证队列 (n = 89)
-# -----------------------------
-g176 <- read.csv(file.path(coh_dir, "GSE176307_clinical_and_scores.csv"), stringsAsFactors = FALSE)
-g176$IGF1R_z <- as.numeric(scale(g176$IGF1R))
-cox_g176 <- coxph(Surv(os_months, os_event) ~ IGF1R_z, data = g176)
-s_g176   <- summary(cox_g176)$coefficients["IGF1R_z", ]
-z_rows[["GSE176307_ICI"]] <- data.frame(
-  cohort = "GSE176307 (anti-PD-1/PD-L1 OS)", class = "ICI", n = nrow(g176),
-  effect = sprintf("HR=%.2f", exp(s_g176["coef"])),
-  p_value = s_g176["Pr(>|z|)"], z_resist = s_g176["z"]
-)
-
-# -----------------------------
-# 3. TCGA-BLCA 仅手术 vs 铂类化疗交互模型 (n = 194 KM; n = 295 交互 Cox)
-# -----------------------------
+# ------------------------------------------------------------------------------
+# 3. TCGA-BLCA surgery alone (KM n = 194; Cox positive follow-up n = 193) &
+#    platinum interaction (n = 295) for IGF1R, plasticity, and ERBB2
+# ------------------------------------------------------------------------------
 tcga <- read.csv(file.path(coh_dir, "TCGA_BLCA_surgery_vs_platinum.csv"), stringsAsFactors = FALSE)
-tcga_surg <- tcga %>% filter(treatment == "Surgery_only")  # n = 194
+tcga_surg_km  <- tcga %>% filter(treatment == "Surgery_only", !is.na(IGF1R))
+tcga_surg_cox <- tcga_surg_km %>% filter(os_months > 0) %>% mutate(IGF1R_z = as.numeric(scale(IGF1R)))
 
-# 仅手术队列基线 IGF1R 无预后意义 (KM / Cox)
-cox_surg <- coxph(Surv(os_months, os_event) ~ scale(IGF1R), data = tcga_surg)
-s_surg   <- summary(cox_surg)$coefficients[1, ]
-z_rows[["TCGA_Surgery"]] <- data.frame(
-  cohort = "TCGA-BLCA (Surgery alone OS)", class = "Untreated", n = nrow(tcga_surg),
-  effect = sprintf("HR=%.2f", exp(s_surg["coef"])),
-  p_value = s_surg["Pr(>|z|)"], z_resist = s_surg["z"]
+p_tcga_km <- km_logrank_p(tcga_surg_km$os_months, tcga_surg_km$os_event, tcga_surg_km$IGF1R)
+cox_surg  <- coxph(Surv(os_months, os_event) ~ IGF1R_z, data = tcga_surg_cox)
+r_surg    <- cox_row_ci(cox_surg, "IGF1R_z")
+
+z9_rows[["TCGA_surgery"]] <- data.frame(
+  cohort = "TCGA surgery", modality = "Surgery only", n = nrow(tcga_surg_cox),
+  endpoint = "Overall survival per s.d. IGF1R (Cox; positive follow-up)",
+  effect = sprintf("HR=%.2f (%.2f-%.2f)", r_surg$hr, r_surg$lo, r_surg$hi),
+  p_value = r_surg$p, z_resist = r_surg$z, stringsAsFactors = FALSE
 )
 
-# 铂类化疗 vs 仅手术交互 Cox 模型 (n = 193 正随访手术 + n = 102 铂类 = n = 295)
 tcga_int <- tcga %>%
   filter(os_months > 0, treatment %in% c("Surgery_only", "Platinum")) %>%
   mutate(
     is_platinum = as.numeric(treatment == "Platinum"),
-    plast_z     = as.numeric(scale(plasticity))
+    IGF1R_z     = as.numeric(scale(IGF1R)),
+    plast_z     = as.numeric(scale(plasticity)),
+    ERBB2_z     = as.numeric(scale(ERBB2))
   )
-cox_int <- coxph(Surv(os_months, os_event) ~ plast_z * is_platinum, data = tcga_int)
-cat("\n=== TCGA-BLCA (n =", nrow(tcga_int), ") 可塑性 × 铂类化疗 Cox 交互检验 ===\n")
-print(summary(cox_int)$coefficients)
 
-# -----------------------------
-# 4. GSE70691 新辅助 ddMVAC 铂类化疗队列 (n = 49)
-# -----------------------------
-g706 <- read.csv(file.path(coh_dir, "GSE70691_ddMVAC_49.csv"), stringsAsFactors = FALSE)
-cox_ddmvac <- coxph(Surv(os_months, os_event) ~ scale(plasticity), data = g706)
-s_ddmvac   <- summary(cox_ddmvac)$coefficients[1, ]
-z_rows[["GSE70691_ddMVAC"]] <- data.frame(
-  cohort = "GSE70691 (Neoadjuvant ddMVAC OS)", class = "Platinum", n = nrow(g706),
-  effect = sprintf("HR=%.2f", exp(s_ddmvac["coef"])),
-  p_value = s_ddmvac["Pr(>|z|)"], z_resist = s_ddmvac["z"]
+int_models <- list(
+  IGF1R_x_Platinum      = coxph(Surv(os_months, os_event) ~ IGF1R_z * is_platinum, data = tcga_int),
+  Plasticity_x_Platinum = coxph(Surv(os_months, os_event) ~ plast_z * is_platinum, data = tcga_int),
+  ERBB2_x_Platinum      = coxph(Surv(os_months, os_event) ~ ERBB2_z * is_platinum, data = tcga_int)
+)
+int_df <- do.call(rbind, lapply(names(int_models), function(nm) {
+  sm <- summary(int_models[[nm]])$coefficients
+  it <- nrow(sm)
+  ci <- summary(int_models[[nm]])$conf.int[it, ]
+  data.frame(interaction = nm, n = nrow(tcga_int), HR = unname(ci["exp(coef)"]),
+             CI95_low = unname(ci["lower .95"]), CI95_high = unname(ci["upper .95"]),
+             z = unname(sm[it, "z"]), p_value = unname(sm[it, "Pr(>|z|)"]),
+             stringsAsFactors = FALSE)
+}))
+write.csv(int_df, file.path(output_dir, "TCGA_BLCA_platinum_interactions_295.csv"), row.names = FALSE)
+
+# ------------------------------------------------------------------------------
+# 4. GSE70691 neoadjuvant ddMVAC platinum cohort (n = 49: IGF1R Fig. 4c/i + plasticity Supp. Fig. 6c)
+# ------------------------------------------------------------------------------
+g706 <- read.csv(file.path(coh_dir, "GSE70691_ddMVAC_49.csv"), stringsAsFactors = FALSE) %>%
+  mutate(IGF1R_z = as.numeric(scale(IGF1R)), plast_z = as.numeric(scale(plasticity)))
+
+r_706_igf   <- cox_row_ci(coxph(Surv(os_months, os_event) ~ IGF1R_z, data = g706), "IGF1R_z")
+r_706_plast <- cox_row_ci(coxph(Surv(os_months, os_event) ~ plast_z, data = g706), "plast_z")
+p_706_km    <- km_logrank_p(g706$os_months, g706$os_event, g706$IGF1R)
+cat(sprintf("GSE70691 ddMVAC (n=%d): IGF1R HR=%.2f (P=%.4g, KM P=%.4g); Plasticity HR=%.2f (P=%.4g)\n",
+            nrow(g706), r_706_igf$hr, r_706_igf$p, p_706_km, r_706_plast$hr, r_706_plast$p))
+
+z9_rows[["GSE70691"]] <- data.frame(
+  cohort = "GSE70691", modality = "Platinum", n = nrow(g706),
+  endpoint = "Overall survival per s.d. IGF1R (Cox)",
+  effect = sprintf("HR=%.2f (%.2f-%.2f)", r_706_igf$hr, r_706_igf$lo, r_706_igf$hi),
+  p_value = r_706_igf$p, z_resist = r_706_igf$z, stringsAsFactors = FALSE
 )
 
-# -----------------------------
-# 5. I-SPY2 抗 HER2 临床试验 (GSE181574: n = 52 T-DM1+P; n = 96 全部 HER2+ 臂)
-# -----------------------------
+# ------------------------------------------------------------------------------
+# 5. I-SPY2 anti-HER2 trial (GSE181574): scale predictors strictly AFTER arm subsetting
+# ------------------------------------------------------------------------------
 ispy <- read.csv(file.path(coh_dir, "GSE181574_ISPY2_HER2pos.csv"), stringsAsFactors = FALSE)
-ispy$IGF1R_z <- as.numeric(scale(ispy$IGF1R))
-ispy$ERBB2_z <- as.numeric(scale(ispy$ERBB2))
 
-# 校正 ER/PR 与 ERBB2 的每 SD 残留病变 Logistic 回归
-fit_tdm1 <- glm(residual_disease ~ IGF1R_z + hr_status + ERBB2_z,
-                data = ispy %>% filter(arm == "TDM1_Pertuzumab"), family = binomial())
-fit_all  <- glm(residual_disease ~ IGF1R_z + hr_status + ERBB2_z,
-                data = ispy, family = binomial())
-c_tdm1   <- summary(fit_tdm1)$coefficients["IGF1R_z", ]
-c_all    <- summary(fit_all)$coefficients["IGF1R_z", ]
+eval_ispy_subset <- function(sub_df, arm_label) {
+  sub_df <- sub_df %>%
+    mutate(
+      IGF1R_z = as.numeric(scale(IGF1R)),
+      ERBB2_z = as.numeric(scale(ERBB2)),
+      INSR_z  = if ("INSR" %in% colnames(sub_df)) as.numeric(scale(INSR)) else NA_real_,
+      plast_z = if ("plasticity" %in% colnames(sub_df)) as.numeric(scale(plasticity)) else NA_real_
+    )
+  out_rows <- list()
+  for (pred in c("IGF1R_z", "INSR_z", "plast_z")) {
+    if (all(is.na(sub_df[[pred]]))) next
+    f_un  <- glm(as.formula(paste("residual_disease ~", pred)), data = sub_df, family = binomial())
+    f_adj <- glm(as.formula(paste("residual_disease ~", pred, "+ hr_status + ERBB2_z")), data = sub_df, family = binomial())
+    ru <- glm_row_ci(f_un, pred)
+    ra <- glm_row_ci(f_adj, pred)
+    out_rows[[pred]] <- data.frame(
+      arm = arm_label, predictor = pred, n = nobs(f_adj),
+      OR_unadj = ru$or, p_unadj = ru$p,
+      aOR = ra$or, aOR_low = ra$lo, aOR_high = ra$hi, z_adj = ra$z, p_adj = ra$p,
+      stringsAsFactors = FALSE
+    )
+  }
+  do.call(rbind, out_rows)
+}
 
-z_rows[["ISPY2_TDM1"]] <- data.frame(
-  cohort = "I-SPY2 GSE181574 (T-DM1 + P residual disease)", class = "Anti-HER2", n = nobs(fit_tdm1),
-  effect = sprintf("aOR=%.2f", exp(c_tdm1["Estimate"])),
-  p_value = c_tdm1["Pr(>|z|)"], z_resist = c_tdm1["z value"]
+ispy_tdm1 <- eval_ispy_subset(ispy %>% filter(arm == "TDM1_Pertuzumab"), "T-DM1/P (n=52)")
+ispy_pert <- eval_ispy_subset(ispy %>% filter(arm %in% c("TDM1_Pertuzumab", "THP")), "Pertuzumab arms T-DM1/P+THP (n=96)")
+ispy_all  <- eval_ispy_subset(ispy, "All HER2+ arms incl. TH control (n=127)")
+ispy_tab  <- bind_rows(ispy_tdm1, ispy_pert, ispy_all)
+write.csv(ispy_tab, file.path(output_dir, "ISPY2_GSE181574_all_models.csv"), row.names = FALSE)
+
+r_ispy <- ispy_tdm1 %>% filter(predictor == "IGF1R_z")
+z9_rows[["ISPY2"]] <- data.frame(
+  cohort = "I-SPY2", modality = "Anti-HER2", n = r_ispy$n,
+  endpoint = "Residual disease per s.d. IGF1R (+ER/PR, ERBB2)",
+  effect = sprintf("aOR=%.2f (%.2f-%.2f)", r_ispy$aOR, r_ispy$aOR_low, r_ispy$aOR_high),
+  p_value = r_ispy$p_adj, z_resist = r_ispy$z_adj, stringsAsFactors = FALSE
 )
-z_rows[["ISPY2_AllHER2"]] <- data.frame(
-  cohort = "I-SPY2 GSE181574 (All HER2+ arms residual disease)", class = "Anti-HER2", n = nobs(fit_all),
-  effect = sprintf("aOR=%.2f", exp(c_all["Estimate"])),
-  p_value = c_all["Pr(>|z|)"], z_resist = c_all["z value"]
-)
 
-# -----------------------------
-# 6. transNOAH 随机 III 期 (GSE50948, n = 114)、配对治疗前后 (GSE243375 n = 43; GSE114082 n = 17) 及辅助曲妥珠单抗 RFS (GSE55348, n = 53)
-# -----------------------------
+# ------------------------------------------------------------------------------
+# 6. transNOAH (GSE50948: chemo+trastuzumab vs chemo alone; MWU),
+#    NCT02326974 (GSE243375, n=43 pairs), GSE114082 (IGF1 & ERBB2, n=17 pairs),
+#    and GSE55348 adjuvant trastuzumab RFS (n=53)
+# ------------------------------------------------------------------------------
 noah <- read.csv(file.path(coh_dir, "GSE50948_transNOAH_114.csv"), stringsAsFactors = FALSE)
-noah$IGF1R_z <- as.numeric(scale(noah$IGF1R))
-fit_noah_h <- glm(residual_disease ~ IGF1R_z, data = noah %>% filter(arm == "Chemo_Trastuzumab"), family = binomial())
-c_noah_h   <- summary(fit_noah_h)$coefficients["IGF1R_z", ]
-z_rows[["transNOAH_HER2"]] <- data.frame(
-  cohort = "transNOAH GSE50948 (Chemo + Trastuzumab)", class = "Anti-HER2", n = nobs(fit_noah_h),
-  effect = sprintf("OR=%.2f", exp(c_noah_h["Estimate"])),
-  p_value = c_noah_h["Pr(>|z|)"], z_resist = c_noah_h["z value"]
+noah_h <- noah %>% filter(arm == "Chemo_Trastuzumab") %>% mutate(IGF1R_z = as.numeric(scale(IGF1R)))
+noah_c <- noah %>% filter(arm == "Chemo_Alone")       %>% mutate(IGF1R_z = as.numeric(scale(IGF1R)))
+
+p_noah_h <- wilcox.test(noah_h$IGF1R[noah_h$residual_disease == 1],
+                        noah_h$IGF1R[noah_h$residual_disease == 0])$p.value
+d_noah_h <- median(noah_h$IGF1R[noah_h$residual_disease == 1]) - median(noah_h$IGF1R[noah_h$residual_disease == 0])
+p_noah_c <- wilcox.test(noah_c$IGF1R[noah_c$residual_disease == 1],
+                        noah_c$IGF1R[noah_c$residual_disease == 0])$p.value
+cat(sprintf("transNOAH MWU (RD vs pCR): Chemo+Trastuzumab (n=%d) P=%.4g; Chemo alone (n=%d) P=%.4g\n",
+            nrow(noah_h), p_noah_h, nrow(noah_c), p_noah_c))
+
+z9_rows[["transNOAH"]] <- data.frame(
+  cohort = "transNOAH", modality = "Anti-HER2", n = nrow(noah_h),
+  endpoint = "Residual disease vs pCR baseline IGF1R (MWU)",
+  effect = sprintf("Delta_med=%.2f", d_noah_h),
+  p_value = p_noah_h, z_resist = p_to_signed_z(p_noah_h, d_noah_h), stringsAsFactors = FALSE
 )
 
-# NCT02326974 / GSE243375 (n = 43 对 T-DM1 治疗前后配对活检 IGF1R 上调)
+# NCT02326974 / GSE243375 (n = 43 paired T-DM1 biopsies: IGF1R, plasticity, ERBB2/luminal shifts)
 g243 <- read.csv(file.path(coh_dir, "GSE243375_TDM1_43pairs.csv"), stringsAsFactors = FALSE)
 wt_243 <- wilcox.test(g243$IGF1R_post, g243$IGF1R_pre, paired = TRUE)
-z_rows[["GSE243375_TDM1_paired"]] <- data.frame(
-  cohort = "NCT02326974 GSE243375 (Paired T-DM1 induction)", class = "Anti-HER2", n = nrow(g243),
-  effect = sprintf("Delta=%.2f", median(g243$IGF1R_post - g243$IGF1R_pre)),
-  p_value = wt_243$p.value,
-  z_resist = p_to_signed_z(wt_243$p.value, median(g243$IGF1R_post - g243$IGF1R_pre))
+d_243  <- median(g243$IGF1R_post - g243$IGF1R_pre)
+if (all(c("plasticity_post", "plasticity_pre") %in% colnames(g243))) {
+  cat(sprintf("GSE243375 paired plasticity shift P=%.4g\n",
+              wilcox.test(g243$plasticity_post, g243$plasticity_pre, paired = TRUE)$p.value))
+}
+if (all(c("ERBB2_post", "ERBB2_pre") %in% colnames(g243))) {
+  cat(sprintf("GSE243375 paired ERBB2 shift P=%.4g\n",
+              wilcox.test(g243$ERBB2_post, g243$ERBB2_pre, paired = TRUE)$p.value))
+}
+z9_rows[["NCT02326974"]] <- data.frame(
+  cohort = "NCT02326974", modality = "Anti-HER2", n = nrow(g243),
+  endpoint = "Paired Post vs Pre IGF1R shift (Wilcoxon)",
+  effect = sprintf("Delta=%.2f", d_243),
+  p_value = wt_243$p.value, z_resist = p_to_signed_z(wt_243$p.value, d_243), stringsAsFactors = FALSE
 )
 
-# GSE114082 (n = 17 对曲妥珠单抗单药术前配对活检)
+# GSE114082 (n = 17 paired trastuzumab biopsies: IGF1 ligand induction & ERBB2 suppression; Fig. 4h-i)
 g114 <- read.csv(file.path(coh_dir, "GSE114082_trastuzumab_17pairs.csv"), stringsAsFactors = FALSE)
-wt_114 <- wilcox.test(g114$IGF1R_post, g114$IGF1R_pre, paired = TRUE)
-z_rows[["GSE114082_paired"]] <- data.frame(
-  cohort = "GSE114082 (Paired preoperative trastuzumab)", class = "Anti-HER2", n = nrow(g114),
-  effect = sprintf("Delta=%.2f", median(g114$IGF1R_post - g114$IGF1R_pre)),
-  p_value = wt_114$p.value,
-  z_resist = p_to_signed_z(wt_114$p.value, median(g114$IGF1R_post - g114$IGF1R_pre))
+wt_114_igf1  <- wilcox.test(g114$IGF1_post, g114$IGF1_pre, paired = TRUE)
+d_114_igf1   <- median(g114$IGF1_post - g114$IGF1_pre)
+if (all(c("ERBB2_post", "ERBB2_pre") %in% colnames(g114))) {
+  wt_114_erbb2 <- wilcox.test(g114$ERBB2_post, g114$ERBB2_pre, paired = TRUE)
+  cat(sprintf("GSE114082 paired (n=%d): IGF1 Delta=+%.2f (P=%.4g); ERBB2 Delta=%.2f (P=%.4g)\n",
+              nrow(g114), d_114_igf1, wt_114_igf1$p.value,
+              median(g114$ERBB2_post - g114$ERBB2_pre), wt_114_erbb2$p.value))
+}
+z9_rows[["GSE114082"]] <- data.frame(
+  cohort = "GSE114082", modality = "Anti-HER2", n = nrow(g114),
+  endpoint = "Paired Post vs Pre IGF1 ligand induction (Wilcoxon)",
+  effect = sprintf("Delta=%.2f", d_114_igf1),
+  p_value = wt_114_igf1$p.value, z_resist = p_to_signed_z(wt_114_igf1$p.value, d_114_igf1),
+  stringsAsFactors = FALSE
 )
 
-# GSE55348 (n = 53 辅助曲妥珠单抗 RFS)
-g553 <- read.csv(file.path(coh_dir, "GSE55348_trastuzumab_RFS_53.csv"), stringsAsFactors = FALSE)
-cox_553 <- coxph(Surv(rfs_months, rfs_event) ~ scale(IGF1R), data = g553)
-s_553   <- summary(cox_553)$coefficients[1, ]
-z_rows[["GSE55348_RFS"]] <- data.frame(
-  cohort = "GSE55348 (Adjuvant trastuzumab RFS)", class = "Anti-HER2", n = nrow(g553),
-  effect = sprintf("HR=%.2f", exp(s_553["coef"])),
-  p_value = s_553["Pr(>|z|)"], z_resist = s_553["z"]
+# GSE55348 (n = 53 adjuvant trastuzumab RFS; Supp. Fig. 6g)
+g553 <- read.csv(file.path(coh_dir, "GSE55348_trastuzumab_RFS_53.csv"), stringsAsFactors = FALSE) %>%
+  mutate(IGF1R_z = as.numeric(scale(IGF1R)))
+r_553 <- cox_row_ci(coxph(Surv(rfs_months, rfs_event) ~ IGF1R_z, data = g553), "IGF1R_z")
+z9_rows[["GSE55348"]] <- data.frame(
+  cohort = "GSE55348", modality = "Anti-HER2", n = nrow(g553),
+  endpoint = "Relapse-free survival per s.d. IGF1R (Cox)",
+  effect = sprintf("HR=%.2f (%.2f-%.2f)", r_553$hr, r_553$lo, r_553$hi),
+  p_value = r_553$p, z_resist = r_553$z, stringsAsFactors = FALSE
 )
 
-# -----------------------------
-# 7. 汇总 9 队列标准化 Z 值森林图数据表
-# -----------------------------
-z_summary <- do.call(rbind, z_rows)
-z_summary$sig_alpha05 <- abs(z_summary$z_resist) >= 1.96
+# ------------------------------------------------------------------------------
+# 7. Export exact 9-cohort harmonised Z-score table (Fig. 4i)
+# ------------------------------------------------------------------------------
+z_summary <- do.call(rbind, z9_rows)
+stopifnot(nrow(z_summary) == 9)
+z_summary <- z_summary[order(-z_summary$z_resist), ]
+z_summary$exceeds_Z_1.96 <- z_summary$z_resist > 1.96
 write.csv(z_summary, file.path(output_dir, "nine_external_cohorts_Zscore_summary.csv"), row.names = FALSE)
-cat("\n=== 9 个外部临床队列统一方向性 Z 值汇总 ===\n")
+cat("\n=== Exact 9-cohort harmonised directional Z-score summary (Fig. 4i) ===\n")
 print(z_summary)
-cat("外部临床队列治疗特异性分析全部完成!\n")
+cat("Completed external clinical cohort specificity analyses.\n")

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-# ============================================================
+# ==============================================================================
 # 04_delaunay_topology_and_spatial_prognosis.py
-# Delaunay 三角剖分 CN–CN 拓扑偶联 (200 次样本内置换) +
-# 无拟合参数双轴空间预后评分 (血管旁 B/CD163- Mac 比值 + CN7 距 CN1 <=100 µm 比例，剔除 aSMA) +
-# 全部 277 对正交空间变量 5 折交叉验证筛选 + 全局血管比例混杂审计 +
-# 27 例 Z-score 平面 Fisher 检验 + 临床整合 (Spatial+IHC, Spatial+HER2/cT) +
-# 发现/验证 ROC、CV Kaplan-Meier、无惩罚 Efron 多因素 Cox 及 L2 (lambda=0.05) 消融检验
-# 对应论文: Results 6, Fig. 6e–i, Supplementary Fig. 8c,f–h
-# Author: Wenhui Chen
-# ============================================================
+# Undirected-edge-deduplicated Delaunay CN-CN coupling (200 permutations;
+# Methods Eq. 4) + equal-weighted two-axis spatial score (aSMA-free) +
+# genuine 5-fold patient-grouped CV screen across orthogonal spatial pairs
+# (prespecified biological directions; no outcome peeking) + export of
+# all50_qc_18plex_14features.csv for Module 07 + OOF 27-patient plane Fisher
+# tests + bladder-sparing CR & HER2 IHC 2+ ROCs + standardised unpenalised
+# Efron multivariable Cox (n = 26) & L2 (lambda = 0.05) ablations.
+# Manuscript mapping: Fig. 6e-i; Supp. Fig. 7e-f; Supp. Fig. 8c,f-h
+# ==============================================================================
 
 import os
 from itertools import combinations
@@ -22,9 +23,9 @@ from lifelines import CoxPHFitter
 from lifelines.statistics import logrank_test
 from lifelines.utils import concordance_index
 
-# ==========================================
-# 1. 配置路径与参数
-# ==========================================
+# ==============================================================================
+# 1. Paths, parameters, and canonical biological signs
+# ==============================================================================
 GATED_DIR    = "results/06_mIHC/03_gated_13lineages"
 CN_DIR       = "results/06_mIHC/04_vessel_niches_and_CN10/slide_cn_assignments"
 VES_CSV      = "results/06_mIHC/04_vessel_niches_and_CN10/slide_vessel_distance_and_ki67_93slides.csv"
@@ -34,80 +35,123 @@ OUT_DIR      = "results/06_mIHC/05_topology_and_prognosis"
 
 os.makedirs(OUT_DIR, exist_ok=True)
 
-CN_HER2_ID   = 1      # CN1: HER2+ 肿瘤核心邻域
-CN_HER2NEG_ID = 7     # CN7: PanCK+ HER2- 肿瘤邻域
-PROX_UM      = 100.0  # CN7 靠近 CN1 的空间邻近阈值 (100 µm)
-N_PERM_DEL   = 200    # Delaunay 拓扑检验每个样本内置换次数
-SEED         = 42
+CN_HER2_ID    = 1      # CN1: HER2+ tumour core
+CN_M1_ID      = 3      # CN3: CD163- macrophage niche
+CN_SMA_ID     = 4      # CN4: aSMA+ stroma/mural
+CN_VASC_ID    = 5      # CN5: CD31+ vascular niche
+CN_HER2NEG_ID = 7      # CN7: PanCK+ HER2- tumour
+CN_B_ID       = 9      # CN9: CD20+/CD21+ B-cell niche
+PROX_UM       = 100.0
+N_PERM_DEL    = 200
+SEED          = 42
+
+# Exact 14 canonical 18-plex spatial metrics and prespecified biological signs
+# (exported for Module 07 Shapley attribution and H&E distillation)
+CANONICAL_14_SIGNS = {
+    "Vasc_CD20TLS_vs_M1_log2":            +1.0,
+    "Tile_HER2_Vasc_CoLoc_frac":          +1.0,
+    "CN7_PanCK_Near100um_CN1_HER2_Frac":  +1.0,
+    "Vasc_Near50um_M1_Frac":              -1.0,
+    "CN_VascImm_vs_M1_log2":              +1.0,
+    "CN1_HER2_Near100um_CN3_M1_Frac":     -1.0,
+    "CN9_Bcell_vs_CN3_M1_log2":           +1.0,
+    "CN5_Vasc_vs_CN4_SMA_log2":           +1.0,
+    "CN1_HER2_Near100um_CN5_Vasc_Frac":   +1.0,
+    "Tile_CN5_Vasc_rich_frac":            +1.0,
+    "CD8_Near50um_Vasc_Frac":             +1.0,
+    "HER2_frac_of_TotalTum":              +1.0,
+    "share_SMA_CAF":                      -1.0,
+    "CD8_Infilt_TotTum_Frac":             +1.0,
+}
 
 
-# ==========================================
-# 2. Delaunay 三角剖分 CN 拓扑偶联 + CN7 距 CN1 <=100 µm 比例计算
-# ==========================================
-def compute_delaunay_and_cn7_cn1_prox(slide_id):
+# ==============================================================================
+# 2. Methods Eq. 4 (deduplicated undirected Delaunay edges) & CN proximity metrics
+# ==============================================================================
+def compute_cn_topology_and_delaunay(slide_id: str):
     """
-    1) 对切片中的 CN1–CN10 连续领地块质心构建 Delaunay 三角剖分，与 200 次块标签置换比较 Z-score。
-    2) 计算 PanCK+ HER2- 领地 (CN7) 中距离最近 HER2+ 领地 (CN1) <= 100 µm 的细胞占比。
-       若切片完全缺失 CN7 (0.0%，如两例 HER2 IHC 3+ 肿瘤)，严格返回 NaN (不做插补)。
+    Compute:
+      1) Undirected-edge-deduplicated Delaunay CN-CN adjacency Z-scores (200 perms;
+         missing CNs on a slide yield NaN rather than zero-biasing cohort medians).
+      2) CN-level proximity & log2 ratio metrics completing the 14 canonical features.
     """
     df = pd.read_parquet(os.path.join(GATED_DIR, f"{slide_id}_gated.parquet"))
     cn = np.load(os.path.join(CN_DIR, f"{slide_id}_CN10.npy"))
-    xy = df[["x_um", "y_um"]].values.astype(np.float32)
+    xy = df[["x_um", "y_um"]].to_numpy(dtype=np.float32)
 
-    # 计算 CN7 距 CN1 <= 100 µm 的空间邻近比例 (Fig. 6 预后轴 2)
-    m_cn1 = (cn == CN_HER2_ID)
-    m_cn7 = (cn == CN_HER2NEG_ID)
-    if np.sum(m_cn7) == 0:
-        cn7_near_cn1 = np.nan
-    elif np.sum(m_cn1) == 0:
-        cn7_near_cn1 = 0.0
-    else:
-        tree_cn1 = cKDTree(xy[m_cn1])
-        d_cn7, _ = tree_cn1.query(xy[m_cn7], k=1)
-        cn7_near_cn1 = float(np.mean(d_cn7 <= PROX_UM))
+    def _near_frac(src_cn: int, tgt_cn: int) -> float:
+        m_src = (cn == src_cn)
+        m_tgt = (cn == tgt_cn)
+        if np.sum(m_src) == 0:
+            return np.nan
+        if np.sum(m_tgt) == 0:
+            return 0.0
+        d, _ = cKDTree(xy[m_tgt]).query(xy[m_src], k=1)
+        return float(np.mean(d <= PROX_UM))
 
-    # 以 100-µm 网格聚合为连续 CN 领地块 (避免单细胞级三角剖分受局部密度主导)
+    cn7_near_cn1 = _near_frac(CN_HER2NEG_ID, CN_HER2_ID)
+    cn1_near_cn3 = _near_frac(CN_HER2_ID, CN_M1_ID)
+    cn1_near_cn5 = _near_frac(CN_HER2_ID, CN_VASC_ID)
+
+    # 100-um tile aggregation for Delaunay graph and CN5 tile richness
     gx = (xy[:, 0] // 100.0).astype(np.int32)
     gy = (xy[:, 1] // 100.0).astype(np.int32)
     blk = pd.DataFrame({"gx": gx, "gy": gy, "x": xy[:, 0], "y": xy[:, 1], "cn": cn})
     blk_agg = blk.groupby(["gx", "gy"]).agg(
         x=("x", "mean"), y=("y", "mean"),
-        cn=("cn", lambda s: int(s.value_counts().index[0]))
+        cn=("cn", lambda s: int(s.value_counts().index[0])),
     ).reset_index()
+    tile_cn5_frac = float(np.mean(blk_agg["cn"] == CN_VASC_ID)) if len(blk_agg) else np.nan
 
-    z_mat = np.zeros((10, 10), dtype=np.float32)
+    # Deduplicated undirected Delaunay edges (Methods Eq. 4)
+    z_mat = np.full((10, 10), np.nan, dtype=np.float64)
     if len(blk_agg) >= 15:
-        pts = blk_agg[["x", "y"]].values
-        lbl = blk_agg["cn"].values - 1  # 0..9
+        pts = blk_agg[["x", "y"]].to_numpy(dtype=np.float64)
+        lbl = blk_agg["cn"].to_numpy(dtype=np.int32) - 1
+        present = np.unique(lbl)
         tri = Delaunay(pts)
-        simplices = tri.simplices
-        edges = np.vstack([simplices[:, [0, 1]], simplices[:, [1, 2]], simplices[:, [0, 2]]])
-        u, v = edges[:, 0], edges[:, 1]
+        s = tri.simplices
+        raw_edges = np.vstack([s[:, [0, 1]], s[:, [1, 2]], s[:, [0, 2]]])
+        # Deduplicate undirected edges so interior/boundary/self edges are each counted once
+        uniq_edges = np.unique(np.sort(raw_edges, axis=1), axis=0)
+        u, v = uniq_edges[:, 0], uniq_edges[:, 1]
 
-        obs = np.zeros((10, 10), dtype=np.float64)
-        np.add.at(obs, (lbl[u], lbl[v]), 1)
-        np.add.at(obs, (lbl[v], lbl[u]), 1)
+        def _count_sym(lvec):
+            mat = np.zeros((10, 10), dtype=np.float64)
+            lu, lv = lvec[u], lvec[v]
+            diff = lu != lv
+            np.add.at(mat, (lu[diff], lv[diff]), 1.0)
+            np.add.at(mat, (lv[diff], lu[diff]), 1.0)
+            np.add.at(mat, (lu[~diff], lv[~diff]), 1.0)
+            return mat
 
+        obs = _count_sym(lbl)
         rng = np.random.default_rng(SEED)
         perm_stack = np.zeros((N_PERM_DEL, 10, 10), dtype=np.float64)
         for p in range(N_PERM_DEL):
-            pl = rng.permutation(lbl)
-            np.add.at(perm_stack[p], (pl[u], pl[v]), 1)
-            np.add.at(perm_stack[p], (pl[v], pl[u]), 1)
+            perm_stack[p] = _count_sym(rng.permutation(lbl))
 
         mu = perm_stack.mean(axis=0)
-        sd = perm_stack.std(axis=0) + 1e-6
-        z_mat = (obs - mu) / sd
+        sd = perm_stack.std(axis=0)
+        for a in present:
+            for b in present:
+                if sd[a, b] > 1e-8:
+                    z_mat[a, b] = (obs[a, b] - mu[a, b]) / sd[a, b]
 
-    return cn7_near_cn1, z_mat
+    return {
+        "CN7_PanCK_Near100um_CN1_HER2_Frac": cn7_near_cn1,
+        "CN1_HER2_Near100um_CN3_M1_Frac": cn1_near_cn3,
+        "CN1_HER2_Near100um_CN5_Vasc_Frac": cn1_near_cn5,
+        "Tile_CN5_Vasc_rich_frac": tile_cn5_frac,
+    }, z_mat
 
 
-# ==========================================
-# 3. 整理全部 52 例基线切片特征表 (39 发现 + 13 验证)
-# ==========================================
+# ==============================================================================
+# 3. Assemble 52-patient baseline table & export all50_qc_18plex_14features.csv
+# ==============================================================================
 clin_df = pd.read_csv(CLIN_CSV)
-ves_df  = pd.read_csv(VES_CSV)
-cns_df  = pd.read_csv(CN_SHARE_CSV)
+ves_df = pd.read_csv(VES_CSV)
+cns_df = pd.read_csv(CN_SHARE_CSV)
 
 base_df = (
     ves_df[ves_df["timepoint"] == "Pre"]
@@ -115,158 +159,246 @@ base_df = (
     .merge(clin_df, on=["patient_id", "cohort", "outcome"], how="left")
 )
 
-cn7_prox_list = []
+# Derived CN log2 ratio metrics completing the 14 canonical features
+eps = 1e-4
+base_df["CN_VascImm_vs_M1_log2"] = np.log2((base_df["CN5"] + base_df["CN9"] + eps) / (base_df["CN3"] + eps))
+base_df["CN9_Bcell_vs_CN3_M1_log2"] = np.log2((base_df["CN9"] + eps) / (base_df["CN3"] + eps))
+# Mask CN5/CN4 ratio as NaN on slides lacking aSMA (prevents spurious ~+9 values when CN4 is absent)
+base_df["CN5_Vasc_vs_CN4_SMA_log2"] = np.where(
+    base_df["share_SMA_CAF"].notna() & base_df["CN4"].notna(),
+    np.log2((base_df["CN5"] + eps) / (base_df["CN4"] + eps)),
+    np.nan,
+)
+
+topo_rows = []
 del_z_disc = []
 for _, row in base_df.iterrows():
-    sid = row["slide_id"]
-    prox, zmat = compute_delaunay_and_cn7_cn1_prox(sid)
-    cn7_prox_list.append(prox)
+    sid = str(row["slide_id"])
+    t_dict, zmat = compute_cn_topology_and_delaunay(sid)
+    t_dict["slide_id"] = sid
+    topo_rows.append(t_dict)
     if row["cohort"] == "Discovery":
         del_z_disc.append(zmat)
 
-base_df["cn7_near_cn1_100um"] = cn7_prox_list
+base_df = base_df.merge(pd.DataFrame(topo_rows), on="slide_id", how="left")
 base_df["is_CR"] = (base_df["outcome"] == "CR").astype(int)
-# 临床序数编码: HER2 IHC (0/1+=1, 2+=2, 3+=3); cT 分期取反 (Tis/Ta=0, T1=1, T2=2 -> 越早期越高分)
 base_df["neg_cT_ord"] = -base_df["cT_stage_ord"]
 
-# 保存发现队列基线 (n = 39) 平均 Delaunay CN–CN 邻接 Z 矩阵
-mean_del_z = np.mean(del_z_disc, axis=0)
-pd.DataFrame(mean_del_z, index=[f"CN{k}" for k in range(1, 11)],
+# Cohort-wide MEDIAN Delaunay Z-matrix across 39 baseline discovery slides (Supp. Fig. 8c)
+med_del_z = np.nanmedian(np.stack(del_z_disc, axis=0), axis=0)
+pd.DataFrame(med_del_z, index=[f"CN{k}" for k in range(1, 11)],
              columns=[f"CN{k}" for k in range(1, 11)]).to_csv(
-    os.path.join(OUT_DIR, "discovery_baseline_Delaunay_CN_Zmatrix_39slides.csv")
+    os.path.join(OUT_DIR, "discovery_baseline_Delaunay_CN_medianZ_39slides.csv")
 )
 
-# ==========================================
-# 4. 无拟合参数双轴空间评分: 发现队列 5 折交叉验证 & 独立时间验证队列冻结评估
-# ==========================================
-disc_cc = base_df[(base_df["cohort"] == "Discovery") & base_df["cn7_near_cn1_100um"].notna()].copy()
-val_cc  = base_df[(base_df["cohort"] == "Validation") & base_df["cn7_near_cn1_100um"].notna()].copy()
+# Compute discovery-anchored 8-feature (aSMA-free) and 12-feature ground-truth 18-plex composites
+# (consumed directly by Module 07 script 04 for Fig. 7b concordance evaluation)
+GT_8_FEATS = [
+    "Vasc_CD20TLS_vs_M1_log2", "Tile_HER2_Vasc_CoLoc_frac",
+    "CN7_PanCK_Near100um_CN1_HER2_Frac", "Vasc_Near50um_M1_Frac",
+    "CN_VascImm_vs_M1_log2", "CN1_HER2_Near100um_CN3_M1_Frac",
+    "CN9_Bcell_vs_CN3_M1_log2", "CN1_HER2_Near100um_CN5_Vasc_Frac",
+]
+GT_12_FEATS = GT_8_FEATS + [
+    "CN5_Vasc_vs_CN4_SMA_log2", "Tile_CN5_Vasc_rich_frac",
+    "CD8_Near50um_Vasc_Frac", "HER2_frac_of_TotalTum",
+]
+disc_ref_mask = base_df["cohort"] == "Discovery"
+z_14 = {}
+for feat_nm, sgn in CANONICAL_14_SIGNS.items():
+    vals = base_df[feat_nm].to_numpy(dtype=np.float64)
+    mu_d = float(np.nanmean(vals[disc_ref_mask]))
+    sd_d = float(np.nanstd(vals[disc_ref_mask], ddof=1)) + 1e-8
+    z_14[feat_nm] = sgn * (vals - mu_d) / sd_d
+base_df["gt_composite_8feat"] = np.nanmean(np.column_stack([z_14[f] for f in GT_8_FEATS]), axis=1)
+base_df["gt_composite_12feat"] = np.nanmean(np.column_stack([z_14[f] for f in GT_12_FEATS]), axis=1)
 
-# 在发现队列内部 5 折交叉验证中仅由训练集学习均值/标准差 (零结局拟合权重)
+# Export all50_qc_18plex_14features.csv consumed by Module 07 (01, 02, 04)
+he_qc_mask = base_df["he_quality_passed"].astype(bool) if "he_quality_passed" in base_df.columns else np.ones(len(base_df), dtype=bool)
+export_cols = ["slide_id", "patient_id", "cohort", "is_CR", "her2_ihc_ord", "neg_cT_ord",
+               "dfs_months", "dfs_event", "gt_composite_8feat", "gt_composite_12feat"] + list(CANONICAL_14_SIGNS.keys())
+export_cols = [c for c in export_cols if c in base_df.columns]
+base_df.loc[he_qc_mask, export_cols].to_csv(
+    os.path.join(OUT_DIR, "all50_qc_18plex_14features.csv"), index=False
+)
+
+# ==============================================================================
+# 4. Equal-weighted two-axis spatial score (5-fold CV discovery & frozen validation)
+# ==============================================================================
+AX1 = "Vasc_CD20TLS_vs_M1_log2"
+AX2 = "CN7_PanCK_Near100um_CN1_HER2_Frac"
+
+disc_cc = base_df[(base_df["cohort"] == "Discovery") & base_df[AX2].notna()].copy()
+val_cc = base_df[(base_df["cohort"] == "Validation") & base_df[AX2].notna()].copy()
+
 skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
-disc_cc["z_axis1_oof"] = np.nan
-disc_cc["z_axis2_oof"] = np.nan
-disc_cc["spatial_score_oof"] = np.nan
-disc_cc["spatial_high_oof"]  = np.nan
+for col in ["z_axis1_oof", "z_axis2_oof", "spatial_score_oof",
+            "axis1_high_oof", "axis2_high_oof", "spatial_high_oof"]:
+    disc_cc[col] = np.nan
 
 for tr_idx, te_idx in skf.split(disc_cc, disc_cc["is_CR"]):
-    tr = disc_cc.iloc[tr_idx]
-    te = disc_cc.iloc[te_idx]
+    tr, te = disc_cc.iloc[tr_idx], disc_cc.iloc[te_idx]
+    m1, s1 = tr[AX1].mean(), tr[AX1].std(ddof=1)
+    m2, s2 = tr[AX2].mean(), tr[AX2].std(ddof=1)
 
-    z1_tr = (tr["perivasc_B_to_CD163negMac_log2"] - tr["perivasc_B_to_CD163negMac_log2"].mean()) / tr["perivasc_B_to_CD163negMac_log2"].std()
-    z2_tr = (tr["cn7_near_cn1_100um"] - tr["cn7_near_cn1_100um"].mean()) / tr["cn7_near_cn1_100um"].std()
-    s_tr  = 0.5 * (z1_tr + z2_tr)
-    med_tr = float(np.median(s_tr))
+    z1_tr = (tr[AX1] - m1) / s1
+    z2_tr = (tr[AX2] - m2) / s2
+    sp_tr = 0.5 * (z1_tr + z2_tr)
 
-    z1_te = (te["perivasc_B_to_CD163negMac_log2"] - tr["perivasc_B_to_CD163negMac_log2"].mean()) / tr["perivasc_B_to_CD163negMac_log2"].std()
-    z2_te = (te["cn7_near_cn1_100um"] - tr["cn7_near_cn1_100um"].mean()) / tr["cn7_near_cn1_100um"].std()
-    s_te  = 0.5 * (z1_te + z2_te)
+    z1_te = (te[AX1] - m1) / s1
+    z2_te = (te[AX2] - m2) / s2
+    sp_te = 0.5 * (z1_te + z2_te)
 
-    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("z_axis1_oof")] = z1_te.values
-    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("z_axis2_oof")] = z2_te.values
-    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("spatial_score_oof")] = s_te.values
-    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("spatial_high_oof")]  = (s_te.values >= med_tr).astype(int)
+    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("z_axis1_oof")] = z1_te.to_numpy()
+    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("z_axis2_oof")] = z2_te.to_numpy()
+    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("spatial_score_oof")] = sp_te.to_numpy()
+    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("axis1_high_oof")] = (z1_te.to_numpy() >= float(np.median(z1_tr))).astype(int)
+    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("axis2_high_oof")] = (z2_te.to_numpy() >= float(np.median(z2_tr))).astype(int)
+    disc_cc.iloc[te_idx, disc_cc.columns.get_loc("spatial_high_oof")] = (sp_te.to_numpy() >= float(np.median(sp_tr))).astype(int)
 
-# 冻结全发现队列标准化参数并直接前推至 13 例独立时间验证队列
-mu1, sd1 = disc_cc["perivasc_B_to_CD163negMac_log2"].mean(), disc_cc["perivasc_B_to_CD163negMac_log2"].std()
-mu2, sd2 = disc_cc["cn7_near_cn1_100um"].mean(), disc_cc["cn7_near_cn1_100um"].std()
-mu_ihc, sd_ihc = disc_cc["her2_ihc_ord"].mean(), disc_cc["her2_ihc_ord"].std()
-mu_ct,  sd_ct  = disc_cc["neg_cT_ord"].mean(), disc_cc["neg_cT_ord"].std()
+# Freeze discovery standardisation parameters for independent temporal validation
+mu1, sd1 = disc_cc[AX1].mean(), disc_cc[AX1].std(ddof=1)
+mu2, sd2 = disc_cc[AX2].mean(), disc_cc[AX2].std(ddof=1)
+mu_ihc, sd_ihc = disc_cc["her2_ihc_ord"].mean(), disc_cc["her2_ihc_ord"].std(ddof=1)
+mu_ct, sd_ct = disc_cc["neg_cT_ord"].mean(), disc_cc["neg_cT_ord"].std(ddof=1)
 
 for df_part in [disc_cc, val_cc]:
-    z1   = (df_part["perivasc_B_to_CD163negMac_log2"] - mu1) / sd1
-    z2   = (df_part["cn7_near_cn1_100um"] - mu2) / sd2
+    z1 = (df_part[AX1] - mu1) / sd1
+    z2 = (df_part[AX2] - mu2) / sd2
     zihc = (df_part["her2_ihc_ord"] - mu_ihc) / sd_ihc
-    zct  = (df_part["neg_cT_ord"] - mu_ct) / sd_ct
-    sp   = 0.5 * (z1 + z2)
-
+    zct = (df_part["neg_cT_ord"] - mu_ct) / sd_ct
+    sp = 0.5 * (z1 + z2)
     df_part["spatial_score_frozen"] = sp
-    # 临床整合基准模型 (固定无拟合权重): Spatial + IHC (0.75/0.25) 与 Spatial + HER2/cT (50/50)
-    df_part["spatial_plus_ihc"]     = 0.75 * sp + 0.25 * zihc
+    df_part["spatial_plus_ihc"] = 0.75 * sp + 0.25 * zihc
     df_part["spatial_plus_her2_cT"] = 0.50 * sp + 0.25 * zihc + 0.25 * zct
 
-# ==========================================
-# 5. 完整病例 DFS 生存、27 例 Z-score 平面 Fisher 检验、多因素 Cox 与 L2 消融
-# ==========================================
-# 发现队列完整病例 DFS (n = 27, 9 复发事件; 剔除 2 例无 CN7 的 HER2 3+ 肿瘤)
+# ==============================================================================
+# 5. DFS survival (n=27), OOF Fisher tests, standardised Cox (n=26), ROCs & ablations
+# ==============================================================================
 dfs_27 = disc_cc[disc_cc["dfs_months"].notna() & disc_cc["dfs_event"].notna()].copy()
-print(f"=== 发现队列完整病例 DFS (n = {len(dfs_27)}, 事件 = {int(dfs_27['dfs_event'].sum())}) ===")
+print(f"=== Discovery complete-case DFS (n = {len(dfs_27)}, events = {int(dfs_27['dfs_event'].sum())}) ===")
 
-# 5A. 交叉验证 Kaplan-Meier Log-rank 检验与 C-index
 hi = dfs_27["spatial_high_oof"] == 1
 lr_cv = logrank_test(dfs_27.loc[hi, "dfs_months"], dfs_27.loc[~hi, "dfs_months"],
-                     dfs_27.loc[hi, "dfs_event"],  dfs_27.loc[~hi, "dfs_event"])
-c_cv  = concordance_index(dfs_27["dfs_months"], dfs_27["spatial_score_oof"], dfs_27["dfs_event"])
-print(f"  双轴空间评分 CV C-index = {c_cv:.3f}, CV Log-rank P = {lr_cv.p_value:.4g}")
+                     dfs_27.loc[hi, "dfs_event"], dfs_27.loc[~hi, "dfs_event"])
+c_cv = concordance_index(dfs_27["dfs_months"], dfs_27["spatial_score_oof"], dfs_27["dfs_event"])
+print(f"  Two-axis spatial score CV C-index = {c_cv:.3f}, CV log-rank P = {lr_cv.p_value:.4g}")
 
-# 5B. 27 例 Z-score 平面 (Fig. 6e): 单轴中位分割 vs 等权双轴分割复发率 Fisher 精确检验
-for nm, col in [("Axis1_only", "z_axis1_oof"), ("Axis2_only", "z_axis2_oof"), ("Combined_2axis", "spatial_score_oof")]:
-    flag = dfs_27[col] >= np.median(dfs_27[col])
+# 27-patient Z-score plane Fisher exact tests using strictly OOF training-fold medians (Fig. 6e)
+for nm, hcol in [("Axis1_only", "axis1_high_oof"), ("Axis2_only", "axis2_high_oof"), ("Combined_2axis", "spatial_high_oof")]:
+    flag = dfs_27[hcol] == 1
     tab = [[int(dfs_27.loc[flag, "dfs_event"].sum()), int((~dfs_27.loc[flag, "dfs_event"].astype(bool)).sum())],
            [int(dfs_27.loc[~flag, "dfs_event"].sum()), int((~dfs_27.loc[~flag, "dfs_event"].astype(bool)).sum())]]
     _, p_f = fisher_exact(tab)
-    print(f"  Z-score 平面 {nm:15s} Fisher P = {p_f:.4g}")
+    print(f"  OOF Z-score plane {nm:15s} Fisher P = {p_f:.4g}")
 
-# 5C. 多因素无惩罚 Efron Cox 模型 (n = 26, 剔除无手术方式记录的 P45)
+# Unpenalised Efron multivariable Cox (n = 26 complete surgical modality; continuous covariates scaled to SD = 1)
 dfs_26 = dfs_27[dfs_27["cystectomy_vs_turbt"].notna()].copy()
+cox_df26 = pd.DataFrame({
+    "dfs_months": dfs_26["dfs_months"].to_numpy(dtype=float),
+    "dfs_event": dfs_26["dfs_event"].to_numpy(dtype=int),
+    "spatial_score_sd": (dfs_26["spatial_score_frozen"] - dfs_26["spatial_score_frozen"].mean()) / dfs_26["spatial_score_frozen"].std(ddof=1),
+    "her2_ihc_sd": (dfs_26["her2_ihc_ord"] - dfs_26["her2_ihc_ord"].mean()) / dfs_26["her2_ihc_ord"].std(ddof=1),
+    "is_cT2": dfs_26["is_cT2"].to_numpy(dtype=float),
+    "cystectomy_vs_turbt": dfs_26["cystectomy_vs_turbt"].to_numpy(dtype=float),
+})
 cph_unpen = CoxPHFitter(penalizer=0.0)
-cph_unpen.fit(
-    dfs_26[["dfs_months", "dfs_event", "spatial_score_frozen", "her2_ihc_ord", "is_cT2", "cystectomy_vs_turbt"]],
-    duration_col="dfs_months", event_col="dfs_event"
-)
-print("\n=== 无惩罚 Efron 多因素 Cox 模型 (n = 26) ===")
-print(cph_unpen.summary[["coef", "exp(coef)", "p"]])
+cph_unpen.fit(cox_df26, duration_col="dfs_months", event_col="dfs_event")
+print("\n=== Standardised unpenalised Efron multivariable Cox (n = 26, per 1 s.d.) ===")
+print(cph_unpen.summary[["coef", "exp(coef)", "exp(coef) lower 95%", "exp(coef) upper 95%", "p"]])
 cph_unpen.summary.to_csv(os.path.join(OUT_DIR, "multivariable_Cox_unpenalized_n26.csv"))
 
-# 5D. L2 正则化 (lambda = 0.05) 消融检验 (双轴 vs 轴 1 vs 轴 2)
+# L2 (lambda = 0.05) component ablations
 ablation_rows = []
 for nm, col in [("Two_axis_spatial", "spatial_score_frozen"),
-                ("Axis1_perivasc_B_Mac", "perivasc_B_to_CD163negMac_log2"),
-                ("Axis2_CN7_CN1_prox", "cn7_near_cn1_100um")]:
-    sub = dfs_26[["dfs_months", "dfs_event", "her2_ihc_ord", "is_cT2", "cystectomy_vs_turbt"]].copy()
-    sub["predictor_z"] = (dfs_26[col] - dfs_26[col].mean()) / dfs_26[col].std()
-    cph_l2 = CoxPHFitter(penalizer=0.05, l1_ratio=0.0)
-    cph_l2.fit(sub, duration_col="dfs_months", event_col="dfs_event")
-    auc_val = roc_auc_score(val_cc["is_CR"], val_cc[col] if col != "spatial_score_frozen" else val_cc["spatial_score_frozen"])
+                ("Axis1_perivasc_B_Mac", AX1),
+                ("Axis2_CN7_CN1_prox", AX2)]:
+    sub = cox_df26[["dfs_months", "dfs_event", "her2_ihc_sd", "is_cT2", "cystectomy_vs_turbt"]].copy()
+    sub["predictor_sd"] = (dfs_26[col] - dfs_26[col].mean()) / dfs_26[col].std(ddof=1)
+    cph_l2 = CoxPHFitter(penalizer=0.05, l1_ratio=0.0).fit(sub, duration_col="dfs_months", event_col="dfs_event")
     ablation_rows.append({
         "model": nm,
-        "L2_Cox_HR": float(cph_l2.summary.loc["predictor_z", "exp(coef)"]),
-        "L2_Cox_P":  float(cph_l2.summary.loc["predictor_z", "p"]),
-        "Val_CR_AUROC": auc_val,
+        "L2_Cox_HR": float(cph_l2.summary.loc["predictor_sd", "exp(coef)"]),
+        "L2_Cox_P": float(cph_l2.summary.loc["predictor_sd", "p"]),
+        "Val_CR_AUROC": float(roc_auc_score(val_cc["is_CR"], val_cc[col])),
     })
 pd.DataFrame(ablation_rows).to_csv(os.path.join(OUT_DIR, "component_ablation_L2Cox_and_ValAUROC.csv"), index=False)
 
-# 5E. 独立时间验证队列 CR 判别 AUROC (n = 13 / 12 / 11 完整病例)
-print("\n=== 独立时间验证队列 CR 判别 AUROC ===")
-for nm, col in [("Spatial_only (n=13)", "spatial_score_frozen"),
-                ("Spatial+IHC (n=12)", "spatial_plus_ihc"),
-                ("Spatial+HER2/cT (n=11)", "spatial_plus_her2_cT")]:
-    sub = val_cc.dropna(subset=[col])
-    print(f"  {nm:24s} AUROC = {roc_auc_score(sub['is_CR'], sub[col]):.3f} (n = {len(sub)})")
+# Complete-case ROC evaluations: HER2 IHC 2+ (combined baseline), Bladder-sparing CR, and Validation CR (Fig. 6g)
+comb_cc = pd.concat([disc_cc, val_cc], ignore_index=True)
+ihc2_sub = comb_cc[comb_cc["her2_ihc_ord"] == 2].dropna(subset=["spatial_score_frozen"])
+if len(ihc2_sub) >= 10:
+    print(f"\nCombined baseline HER2 IHC 2+ CR AUROC (n={len(ihc2_sub)}): {roc_auc_score(ihc2_sub['is_CR'], ihc2_sub['spatial_score_frozen']):.3f}")
+if "bladder_sparing_cr" in disc_cc.columns:
+    bs_sub = disc_cc.dropna(subset=["bladder_sparing_cr", "spatial_score_oof"])
+    if len(bs_sub) >= 10:
+        print(f"Discovery bladder-sparing CR OOF AUROC (n={len(bs_sub)}): {roc_auc_score(bs_sub['bladder_sparing_cr'], bs_sub['spatial_score_oof']):.3f}")
 
-# ==========================================
-# 6. 277 对正交空间特征 5 折交叉验证穷举筛选 + 全局血管比例相关性审计
-# ==========================================
-cand_cols = [c for c in ["perivasc_B_to_CD163negMac_log2", "cn7_near_cn1_100um", "dist_ves_her2_pos",
-                         "dist_ves_her2_neg"] + [f"CN{k}" for k in range(1, 11)] if c in dfs_27.columns]
+print("\n=== Independent temporal validation CR AUROC ===")
+for nm, col in [("Spatial_only", "spatial_score_frozen"),
+                ("Spatial+IHC", "spatial_plus_ihc"),
+                ("Spatial+HER2/cT", "spatial_plus_her2_cT")]:
+    sub = val_cc.dropna(subset=[col])
+    print(f"  {nm:18s} AUROC = {roc_auc_score(sub['is_CR'], sub[col]):.3f} (n = {len(sub)})")
+
+# ==============================================================================
+# 6. Univariate 50-um / CN prognosis benchmark (Supp. Fig. 7e-f) &
+#    genuine 5-fold CV screen across orthogonal two-variable spatial pairs
+# ==============================================================================
+# Biological directions matched to S8b_CN10_Centroids (CN8 = DC-Dom [+1], CN10 = CD8_exh-Dom [-1])
+pool_signs = dict(CANONICAL_14_SIGNS)
+for k, sgn in [(1, +1), (2, +1), (3, -1), (4, -1), (5, +1), (6, +1), (7, -1), (8, +1), (9, +1), (10, -1)]:
+    pool_signs[f"CN{k}"] = float(sgn)
+cand_cols = [c for c in pool_signs if c in dfs_27.columns]
+
+uni_bench_rows = []
+for f in cand_cols:
+    sub_d = dfs_27[[f, "dfs_months", "dfs_event"]].dropna()
+    sub_c = disc_cc[[f, "is_CR"]].dropna()
+    sub_2 = comb_cc[comb_cc["her2_ihc_ord"] == 2][[f, "is_CR"]].dropna()
+    if len(sub_d) < 20 or len(sub_c) < 25:
+        continue
+    sgn = pool_signs[f]
+    uni_bench_rows.append({
+        "feature": f,
+        "favorable_sign": int(sgn),
+        "n_dfs": len(sub_d),
+        "Disc_DFS_Cindex": concordance_index(sub_d["dfs_months"], sgn * sub_d[f], sub_d["dfs_event"]),
+        "Disc_CR_AUROC": roc_auc_score(sub_c["is_CR"], sgn * sub_c[f]),
+        "HER2_2p_CR_AUROC": roc_auc_score(sub_2["is_CR"], sgn * sub_2[f]) if len(sub_2) >= 15 else np.nan,
+    })
+pd.DataFrame(uni_bench_rows).sort_values("Disc_DFS_Cindex", ascending=False).to_csv(
+    os.path.join(OUT_DIR, "suppFig7ef_univariate_spatial_prognosis_benchmark.csv"), index=False
+)
+
 pair_screen_rows = []
 for f1, f2 in combinations(cand_cols, 2):
-    sub = dfs_27[[f1, f2, "dfs_months", "dfs_event", "global_vessel_frac"]].dropna()
+    sub = dfs_27[[f1, f2, "dfs_months", "dfs_event", "is_CR", "global_vessel_frac"]].dropna().reset_index(drop=True)
     if len(sub) < 25:
         continue
-    # 剔除高度共线特征对 (|r| >= 0.70)，保留全部正交组合
     if abs(spearmanr(sub[f1], sub[f2]).statistic) >= 0.70:
         continue
-    z_sum = 0.5 * ((sub[f1] - sub[f1].mean()) / sub[f1].std() + (sub[f2] - sub[f2].mean()) / sub[f2].std())
-    c_val = max(concordance_index(sub["dfs_months"], z_sum, sub["dfs_event"]),
-                concordance_index(sub["dfs_months"], -z_sum, sub["dfs_event"]))
-    rho_ves = spearmanr(z_sum, sub["global_vessel_frac"]).statistic
-    pair_screen_rows.append({"feat1": f1, "feat2": f2, "C_index": c_val, "rho_global_vessel": rho_ves})
 
-pd.DataFrame(pair_screen_rows).sort_values("C_index", ascending=False).to_csv(
-    os.path.join(OUT_DIR, "orthogonal_spatial_pairs_screen_and_vessel_audit.csv"), index=False
+    # Strict 5-fold patient-grouped CV standardisation with prespecified biological signs
+    oof_score = np.full(len(sub), np.nan, dtype=np.float64)
+    cv5 = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+    for tr_i, te_i in cv5.split(sub, sub["dfs_event"]):
+        s1_tr = sub.iloc[tr_i][f1]; s2_tr = sub.iloc[tr_i][f2]
+        z1_te = pool_signs[f1] * (sub.iloc[te_i][f1] - s1_tr.mean()) / (s1_tr.std(ddof=1) + 1e-8)
+        z2_te = pool_signs[f2] * (sub.iloc[te_i][f2] - s2_tr.mean()) / (s2_tr.std(ddof=1) + 1e-8)
+        oof_score[te_i] = 0.5 * (z1_te.to_numpy() + z2_te.to_numpy())
+
+    c_oof = concordance_index(sub["dfs_months"], oof_score, sub["dfs_event"])
+    rho_ves = spearmanr(oof_score, sub["global_vessel_frac"]).statistic
+    pair_screen_rows.append({
+        "feat1": f1, "feat2": f2, "n_complete": len(sub),
+        "cv5_oof_C_index": c_oof, "rho_global_vessel": rho_ves,
+    })
+
+pd.DataFrame(pair_screen_rows).sort_values("cv5_oof_C_index", ascending=False).to_csv(
+    os.path.join(OUT_DIR, "orthogonal_spatial_pairs_5foldCV_screen.csv"), index=False
 )
 
 disc_cc.to_csv(os.path.join(OUT_DIR, "discovery_baseline_spatial_scores.csv"), index=False)
 val_cc.to_csv(os.path.join(OUT_DIR, "validation_baseline_spatial_scores.csv"), index=False)
-print("Delaunay 拓扑与双轴空间预后建模分析全部完成!")
+print("Completed Delaunay topology, 5-fold CV screen and two-axis spatial survival modelling.")
