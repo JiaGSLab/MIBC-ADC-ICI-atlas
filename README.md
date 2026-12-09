@@ -2,7 +2,7 @@
 
 Analysis code repository accompanying the manuscript (Release v1.0):
 
-> **Multi-omic profiling defines plasticity and vascular-immune architecture governing HER2 antibody-drug conjugate response in bladder cancer**
+> **Multi-omic profiling defines plasticity and vascular-immune architecture shaping HER2-ADC immunotherapy response in bladder cancer**
 
 All **21 standalone scripts** in this repository correspond strictly **1-to-1** to the final analyses, statistical models and figures reported in the manuscript (Methods, **Figs. 1–7** and **Supplementary Figs. 1–9**; **Fig. 8** is a conceptual working model). Each script is self-contained, written entirely in English, linear from top to bottom and configured via a single path/parameter block at the top of the file.
 
@@ -55,6 +55,6 @@ All **21 standalone scripts** in this repository correspond strictly **1-to-1** 
 
 ## Citation
 
-Wenhui Chen<sup>†</sup>, Yan Mei<sup>†</sup>, Lingmin Kong<sup>†</sup>, Weibiao Wang, Huoming Li, Yichen Li, Yanjie Shen, Yuhong Wang, Zhenhuan Feng, Cheng Ma, Jinxin Guo, Liu Huang, Junjie He, Meiqin Li, Yan Guo, Junxing Chen<sup>*</sup>, Shi-Ting Feng<sup>*</sup>, Guangshuai Jia<sup>*</sup> & Huanjun Wang<sup>*</sup>. *Multi-omic profiling defines plasticity and vascular-immune architecture governing HER2 antibody-drug conjugate response in bladder cancer.* (In submission).
+Wenhui Chen<sup>†</sup>, Yan Mei<sup>†</sup>, Lingmin Kong<sup>†</sup>, Weibiao Wang, Huoming Li, Yichen Li, Yanjie Shen, Yuhong Wang, Zhenhuan Feng, Cheng Ma, Jinxin Guo, Liu Huang, Junjie He, Meiqin Li, Yan Guo, Junxing Chen<sup>*</sup>, Shi-Ting Feng<sup>*</sup>, Guangshuai Jia<sup>*</sup> & Huanjun Wang<sup>*</sup>. *Multi-omic profiling defines plasticity and vascular-immune architecture shaping HER2-ADC immunotherapy response in bladder cancer.* (In submission).
 
 Correspondence: `chenjunx@mail.sysu.edu.cn`; `fengsht@mail.sysu.edu.cn`; `guangshuai.jia@gzhmu.edu.cn`; `wanghj45@mail.sysu.edu.cn`.
