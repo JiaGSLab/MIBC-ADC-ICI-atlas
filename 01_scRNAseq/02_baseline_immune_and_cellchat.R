@@ -4,7 +4,7 @@
 # 02_baseline_immune_and_cellchat.R
 # Compartment/subtype R_o/e enrichment, strict patient-level baseline immune
 # testing (exact Wilcoxon, Brunner-Munzel, within-lineage CLR-Welch; n = 24),
-# 16 T/NK subclusters (ProjecTILs + UCell 20 functional modules including
+# 16 T/NK subclusters (UCell 20 pan-cancer T-cell functional modules from Chu et al., Nat. Med. 2023, including
 # t07_T_MKI67), 33-biopsy subtype co-occurrence, and protein-only CellChat v2.2.0.
 # Manuscript mapping: Fig. 1d,g; Supplementary Fig. 1g; Supplementary Fig. 2a-g
 # ==============================================================================
@@ -13,7 +13,6 @@ suppressPackageStartupMessages({
   library(Seurat)
   library(harmony)
   library(UCell)
-  library(ProjecTILs)
   library(CellChat)
   library(dplyr)
   library(tidyr)
@@ -29,7 +28,6 @@ set.seed(123)
 # ------------------------------------------------------------------------------
 seu_fp          <- "results/01_scRNAseq/seu_final_annotated_368390.qs"
 tnk_markers_fp  <- "data/signatures/Table_S4_T_NK_20_functional_modules.csv"
-projectils_ref  <- "data/reference/CD8T_human_ref_v1.rds"
 output_dir      <- "results/01_scRNAseq/immune_and_cellchat"
 
 min_cd8_cells_per_pt <- 10   # Yields n = 23 evaluable baseline patients for CD8+ module tests
@@ -151,7 +149,7 @@ write.csv(res_sub55_whole,   file.path(output_dir, "baseline_subtype55_wholebiop
 write.csv(res_sub55_lineage, file.path(output_dir, "baseline_subtype55_withinlineage_stats.csv"), row.names = FALSE)
 
 # ------------------------------------------------------------------------------
-# 3. T/NK compartment analysis (35,575 nuclei, 16 subclusters): ProjecTILs + UCell
+# 3. T/NK compartment analysis (35,575 nuclei, 16 subclusters): Chu et al. (2023) 20 modules via UCell
 # ------------------------------------------------------------------------------
 tnk <- subset(seu, subset = compartment == "T_NK")
 tnk <- NormalizeData(tnk)
@@ -164,17 +162,7 @@ tnk <- RunUMAP(tnk, reduction = "harmony", dims = 1:30)
 # Include t01-t06 CD8+ subclusters AND cycling t07_T_MKI67
 cd8_regex <- "^t0[1-6]_CD8|^t07_T_MKI67"
 
-# 3.1 ProjecTILs reference projection validating t05_CD8_HAVCR2 terminal exhaustion
-if (file.exists(projectils_ref)) {
-  ref_atlas <- readRDS(projectils_ref)
-  tnk_cd8   <- subset(tnk, subset = grepl(cd8_regex, subcluster))
-  tnk_cd8   <- make.projection(tnk_cd8, ref = ref_atlas)
-  tnk_cd8   <- cellstate.predict(ref = ref_atlas, query = tnk_cd8)
-  write.csv(table(tnk_cd8$subcluster, tnk_cd8$functional.cluster),
-            file.path(output_dir, "CD8_ProjecTILs_confusion_matrix.csv"))
-}
-
-# 3.2 UCell scoring across all 20 Table S4 functional signatures (sanitising column names)
+# 3.1 UCell scoring across all 20 curated pan-cancer T-cell functional signatures (Chu et al., Nat. Med. 2023; Supplementary Table 4)
 sig_tbl  <- read.csv(tnk_markers_fp, stringsAsFactors = FALSE)
 if (all(c("module", "gene") %in% colnames(sig_tbl))) {
   sig_list <- split(sig_tbl$gene, sig_tbl$module)
