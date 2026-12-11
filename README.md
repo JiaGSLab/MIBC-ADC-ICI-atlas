@@ -1,6 +1,6 @@
 # MIBC-ADC-ICI-atlas
 
-Analysis code repository accompanying the manuscript (Release v1.0):
+Analysis code repository accompanying the manuscript:
 
 > **Multi-omic profiling defines plasticity and vascular-immune architecture shaping HER2-ADC immunotherapy response in bladder cancer**
 
