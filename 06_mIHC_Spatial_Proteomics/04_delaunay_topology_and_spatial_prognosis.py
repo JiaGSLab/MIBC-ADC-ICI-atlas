@@ -15,8 +15,9 @@ import os
 from itertools import combinations
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
 from scipy.spatial import Delaunay, cKDTree
-from scipy.stats import fisher_exact, spearmanr
+from scipy.stats import fisher_exact, norm, spearmanr
 from sklearn.model_selection import StratifiedKFold
 from sklearn.metrics import roc_auc_score
 from lifelines import CoxPHFitter
@@ -159,11 +160,16 @@ base_df = (
     .merge(clin_df, on=["patient_id", "cohort", "outcome"], how="left")
 )
 
-# Derived CN log2 ratio metrics completing the 14 canonical features
+# Derived CN log2 ratio metrics completing the spatial feature set
 eps = 1e-4
 base_df["CN_VascImm_vs_M1_log2"] = np.log2((base_df["CN5"] + base_df["CN9"] + eps) / (base_df["CN3"] + eps))
 base_df["CN9_Bcell_vs_CN3_M1_log2"] = np.log2((base_df["CN9"] + eps) / (base_df["CN3"] + eps))
-# Mask CN5/CN4 ratio as NaN on slides lacking aSMA (prevents spurious ~+9 values when CN4 is absent)
+# Mask CN4-dependent ratios as NaN on slides lacking aSMA (prevents spurious values when CN4 is absent)
+base_df["CN_VascImm_vs_M1CAF_log2"] = np.where(
+    base_df["share_SMA_CAF"].notna() & base_df["CN4"].notna(),
+    np.log2((base_df["CN5"] + base_df["CN9"] + eps) / (base_df["CN3"] + base_df["CN4"] + eps)),
+    np.nan,
+)
 base_df["CN5_Vasc_vs_CN4_SMA_log2"] = np.where(
     base_df["share_SMA_CAF"].notna() & base_df["CN4"].notna(),
     np.log2((base_df["CN5"] + eps) / (base_df["CN4"] + eps)),
@@ -191,8 +197,8 @@ pd.DataFrame(med_del_z, index=[f"CN{k}" for k in range(1, 11)],
     os.path.join(OUT_DIR, "discovery_baseline_Delaunay_CN_medianZ_39slides.csv")
 )
 
-# Compute discovery-anchored 8-feature (aSMA-free) and 12-feature ground-truth 18-plex composites
-# (consumed directly by Module 07 script 04 for Fig. 7b concordance evaluation)
+# Compute discovery-anchored 8-feature (aSMA-free) and 12-feature (FIG6_TOP12) ground-truth 18-plex composites
+# (consumed directly by Module 07 scripts 02 & 04; excludes all bulk-abundance controls)
 GT_8_FEATS = [
     "Vasc_CD20TLS_vs_M1_log2", "Tile_HER2_Vasc_CoLoc_frac",
     "CN7_PanCK_Near100um_CN1_HER2_Frac", "Vasc_Near50um_M1_Frac",
@@ -200,12 +206,14 @@ GT_8_FEATS = [
     "CN9_Bcell_vs_CN3_M1_log2", "CN1_HER2_Near100um_CN5_Vasc_Frac",
 ]
 GT_12_FEATS = GT_8_FEATS + [
-    "CN5_Vasc_vs_CN4_SMA_log2", "Tile_CN5_Vasc_rich_frac",
-    "CD8_Near50um_Vasc_Frac", "HER2_frac_of_TotalTum",
+    "CN_VascImm_vs_M1CAF_log2", "CN5_Vasc_vs_CN4_SMA_log2",
+    "Tile_CN5_Vasc_rich_frac", "CD8_Near50um_Vasc_Frac",
 ]
+ALL_SIGNS = dict(CANONICAL_14_SIGNS)
+ALL_SIGNS["CN_VascImm_vs_M1CAF_log2"] = +1.0
 disc_ref_mask = base_df["cohort"] == "Discovery"
 z_14 = {}
-for feat_nm, sgn in CANONICAL_14_SIGNS.items():
+for feat_nm, sgn in ALL_SIGNS.items():
     vals = base_df[feat_nm].to_numpy(dtype=np.float64)
     mu_d = float(np.nanmean(vals[disc_ref_mask]))
     sd_d = float(np.nanstd(vals[disc_ref_mask], ddof=1)) + 1e-8
@@ -216,7 +224,8 @@ base_df["gt_composite_12feat"] = np.nanmean(np.column_stack([z_14[f] for f in GT
 # Export all50_qc_18plex_14features.csv consumed by Module 07 (01, 02, 04)
 he_qc_mask = base_df["he_quality_passed"].astype(bool) if "he_quality_passed" in base_df.columns else np.ones(len(base_df), dtype=bool)
 export_cols = ["slide_id", "patient_id", "cohort", "is_CR", "her2_ihc_ord", "neg_cT_ord",
-               "dfs_months", "dfs_event", "gt_composite_8feat", "gt_composite_12feat"] + list(CANONICAL_14_SIGNS.keys())
+               "dfs_months", "dfs_event", "gt_composite_8feat", "gt_composite_12feat",
+               "CN_VascImm_vs_M1CAF_log2"] + list(CANONICAL_14_SIGNS.keys())
 export_cols = [c for c in export_cols if c in base_df.columns]
 base_df.loc[he_qc_mask, export_cols].to_csv(
     os.path.join(OUT_DIR, "all50_qc_18plex_14features.csv"), index=False
@@ -308,19 +317,117 @@ print("\n=== Standardised unpenalised Efron multivariable Cox (n = 26, per 1 s.d
 print(cph_unpen.summary[["coef", "exp(coef)", "exp(coef) lower 95%", "exp(coef) upper 95%", "p"]])
 cph_unpen.summary.to_csv(os.path.join(OUT_DIR, "multivariable_Cox_unpenalized_n26.csv"))
 
-# L2 (lambda = 0.05) component ablations
+# Strict complete-case 6-model component ablations (Supp. Fig. 8h):
+#   1) Out-of-fold 5-fold CV Discovery DFS C-index & log-rank P (n = 23-27)
+#   2) L2-regularised (lambda = 0.05) multivariable Cox adjusting for HER2 IHC,
+#      cT2 stage, surgical modality (cystectomy vs TURBT) and anti-PD-1 agent (n = 22-26)
+#   3) Frozen discovery-scaled temporal validation CR AUROC (n = 13)
+def _fit_cox_l2_ridge(X: np.ndarray, t: np.ndarray, e: np.ndarray, l2: float = 0.05):
+    order = np.argsort(-t, kind="mergesort")
+    Xs, ts, es = X[order], t[order], e[order]
+
+    def _nll(b):
+        eta = np.clip(Xs @ b, -30.0, 30.0)
+        ex = np.exp(eta)
+        cs = np.cumsum(ex)
+        return float(-np.sum(es * (eta - np.log(np.maximum(cs, 1e-300)))) + 0.5 * l2 * np.sum(b * b))
+
+    def _grad(b):
+        eta = np.clip(Xs @ b, -30.0, 30.0)
+        ex = np.exp(eta)
+        cs = np.cumsum(ex)
+        csX = np.cumsum(Xs * ex[:, None], axis=0)
+        return -np.sum(es[:, None] * (Xs - csX / np.maximum(cs[:, None], 1e-300)), axis=0) + l2 * b
+
+    b = minimize(_nll, np.zeros(Xs.shape[1]), jac=_grad, method="BFGS").x
+    eta = np.clip(Xs @ b, -30.0, 30.0)
+    ex = np.exp(eta)
+    cs = np.cumsum(ex)
+    csX = np.cumsum(Xs * ex[:, None], axis=0)
+    H = np.eye(Xs.shape[1]) * l2
+    for i in range(len(ts)):
+        if es[i] != 1:
+            continue
+        w = ex[: i + 1] / cs[i]
+        mu = csX[i] / cs[i]
+        Xc = Xs[: i + 1] - mu[None, :]
+        H += (Xc * w[:, None]).T @ Xc
+    se = np.sqrt(np.diag(np.linalg.inv(H)))
+    pv = 2.0 * norm.sf(np.abs(b / se))
+    return b, se, pv
+
+
+ABLATION_SPECS = [
+    ("Full Spatial score",              [("Vasc_CD20TLS_vs_M1_log2", +1.0), ("CN7_PanCK_Near100um_CN1_HER2_Frac", +1.0)]),
+    ("Drop B cells (Mac + CN7-CN1)",    [("Vasc_Near50um_M1_Frac", -1.0), ("CN7_PanCK_Near100um_CN1_HER2_Frac", +1.0)]),
+    ("Swap B for dual Mac (+ CN7-CN1)", [("Vasc_Near50um_M1_Frac", -1.0), ("CN1_HER2_Near100um_CN3_M1_Frac", -1.0), ("CN7_PanCK_Near100um_CN1_HER2_Frac", +1.0)]),
+    ("Swap B for CD8+ T (+ CN7-CN1)",   [("Vasc_CD8_vs_M1_log2", +1.0), ("CN7_PanCK_Near100um_CN1_HER2_Frac", +1.0), ("CD8_Near50um_Vasc_Frac", +1.0)]),
+    ("Drop all immune (CN only)",       [("CN1_HER2_Near100um_CN5_Vasc_Frac", +1.0), ("CN7_PanCK_Near100um_CN1_HER2_Frac", +1.0)]),
+    ("Drop CN (50-um cell level)",      [("V_13L_N3_pct", -1.0), ("P02_Bystander_PanCK_Near50um_HER2_Frac", +1.0), ("P02_Vasc_aSMAEncased50_Frac", -1.0)]),
+]
+
+disc_all = base_df[base_df["cohort"] == "Discovery"].copy()
+val_all = base_df[base_df["cohort"] == "Validation"].copy()
 ablation_rows = []
-for nm, col in [("Two_axis_spatial", "spatial_score_frozen"),
-                ("Axis1_perivasc_B_Mac", AX1),
-                ("Axis2_CN7_CN1_prox", AX2)]:
-    sub = cox_df26[["dfs_months", "dfs_event", "her2_ihc_sd", "is_cT2", "cystectomy_vs_turbt"]].copy()
-    sub["predictor_sd"] = (dfs_26[col] - dfs_26[col].mean()) / dfs_26[col].std(ddof=1)
-    cph_l2 = CoxPHFitter(penalizer=0.05, l1_ratio=0.0).fit(sub, duration_col="dfs_months", event_col="dfs_event")
+for lbl, fspec in ABLATION_SPECS:
+    fs = [x[0] for x in fspec]
+    sg = np.array([x[1] for x in fspec], dtype=float)
+    if not all(c in disc_all.columns for c in fs):
+        continue
+    sub = disc_all.dropna(subset=fs + ["her2_ihc_ord"]).reset_index(drop=True)
+    X = sub[fs].to_numpy(dtype=float)
+    if "cv5_fold" in sub.columns:
+        folds = sub["cv5_fold"].to_numpy(dtype=int)
+    else:
+        folds = np.zeros(len(sub), dtype=int)
+        for fi, (_, te_i) in enumerate(StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED).split(sub, sub["is_CR"])):
+            folds[te_i] = fi
+    oof = np.zeros(len(sub), dtype=float)
+    for fi in np.unique(folds):
+        tr, va = (folds != fi), (folds == fi)
+        mu, sd = X[tr].mean(0), np.maximum(X[tr].std(0), 1e-8)
+        oof[va] = (((X[va] - mu) / sd) * sg[None, :]).mean(axis=1)
+    sub["oof"] = oof
+
+    m_dfs = sub["dfs_months"].notna() & sub["dfs_event"].notna()
+    sub_dfs = sub.loc[m_dfs].copy()
+    c_ab = float(concordance_index(sub_dfs["dfs_months"], sub_dfs["oof"], sub_dfs["dfs_event"]))
+    hi_ab = sub_dfs["oof"] >= float(np.median(sub_dfs["oof"]))
+    lr_ab = float(logrank_test(sub_dfs.loc[hi_ab, "dfs_months"], sub_dfs.loc[~hi_ab, "dfs_months"],
+                               sub_dfs.loc[hi_ab, "dfs_event"], sub_dfs.loc[~hi_ab, "dfs_event"]).p_value)
+
+    mv_req = ["dfs_months", "dfs_event", "her2_ihc_ord", "is_cT2", "cystectomy_vs_turbt"]
+    if "pd1_agent" in sub.columns:
+        mv_req.append("pd1_agent")
+    mv = sub.dropna(subset=mv_req).copy().reset_index(drop=True)
+    covs = [
+        (mv["oof"] - mv["oof"].mean()) / mv["oof"].std(),
+        (mv["her2_ihc_ord"] - mv["her2_ihc_ord"].mean()) / mv["her2_ihc_ord"].std(),
+        mv["is_cT2"].to_numpy(dtype=float),
+        mv["cystectomy_vs_turbt"].to_numpy(dtype=float),
+    ]
+    if "pd1_agent" in mv.columns:
+        covs.append((mv["pd1_agent"].astype(str) == "Toripalimab").to_numpy(dtype=float))
+    Xmv = np.column_stack(covs)
+    b, se, pv = _fit_cox_l2_ridge(Xmv, mv["dfs_months"].to_numpy(dtype=float), mv["dfs_event"].to_numpy(dtype=int), l2=0.05)
+
+    mu_d, sd_d = X.mean(0), np.maximum(X.std(0), 1e-8)
+    vsub = val_all.dropna(subset=fs + ["her2_ihc_ord"]).reset_index(drop=True)
+    vs = (((vsub[fs].to_numpy(dtype=float) - mu_d) / sd_d) * sg[None, :]).mean(axis=1)
     ablation_rows.append({
-        "model": nm,
-        "L2_Cox_HR": float(cph_l2.summary.loc["predictor_sd", "exp(coef)"]),
-        "L2_Cox_P": float(cph_l2.summary.loc["predictor_sd", "p"]),
-        "Val_CR_AUROC": float(roc_auc_score(val_cc["is_CR"], val_cc[col])),
+        "model": lbl,
+        "DFS_n": len(sub_dfs),
+        "DFS_events": int(sub_dfs["dfs_event"].sum()),
+        "DFS_C_index": c_ab,
+        "DFS_LogRank_P": lr_ab,
+        "MV_n": len(mv),
+        "MV_events": int(mv["dfs_event"].sum()),
+        "L2_Cox_HR": float(np.exp(b[0])),
+        "L2_Cox_CI95_low": float(np.exp(b[0] - 1.96 * se[0])),
+        "L2_Cox_CI95_high": float(np.exp(b[0] + 1.96 * se[0])),
+        "L2_Cox_P": float(pv[0]),
+        "Val_n": len(vsub),
+        "Val_CR_AUROC": float(roc_auc_score(vsub["is_CR"], vs)),
     })
 pd.DataFrame(ablation_rows).to_csv(os.path.join(OUT_DIR, "component_ablation_L2Cox_and_ValAUROC.csv"), index=False)
 

@@ -115,8 +115,8 @@ if (!all(c("gt_composite_8feat", "gt_composite_12feat") %in% colnames(gt18))) {
     CN7_PanCK_Near100um_CN1_HER2_Frac = 1, Vasc_Near50um_M1_Frac = -1,
     CN_VascImm_vs_M1_log2 = 1, CN1_HER2_Near100um_CN3_M1_Frac = -1,
     CN9_Bcell_vs_CN3_M1_log2 = 1, CN1_HER2_Near100um_CN5_Vasc_Frac = 1,
-    CN5_Vasc_vs_CN4_SMA_log2 = 1, Tile_CN5_Vasc_rich_frac = 1,
-    CD8_Near50um_Vasc_Frac = 1, HER2_frac_of_TotalTum = 1
+    CN_VascImm_vs_M1CAF_log2 = 1, CN5_Vasc_vs_CN4_SMA_log2 = 1,
+    Tile_CN5_Vasc_rich_frac = 1, CD8_Near50um_Vasc_Frac = 1
   )
   disc_m <- gt18$cohort == "Discovery"
   z_mat <- sapply(names(gt_signs), function(fn) {

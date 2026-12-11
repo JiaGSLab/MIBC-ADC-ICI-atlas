@@ -7,8 +7,9 @@
 #      zero clinical outcome supervision (only registered serial 18-plex labels)
 #   2) Fine-tunes final 2 Transformer blocks + LayerNorm with L2-SP (lambda=0.05)
 #   3) Detrusor-downweighted slide pooling: w_i = (1 - p_CN4_SMA)^2 (Methods Eq. 5)
-#   4) Complete-case unit-normalised cross-covariance projection onto Top 12
-#      spatial targets (no silent NaN mean-imputation)
+#   4) Complete-case unit-normalised cross-covariance projection onto the 12
+#      prespecified discovery-cohort spatial targets (FIG6_TOP12; zero bulk-
+#      abundance controls, zero temporal validation exposure, no NaN imputation)
 #   5) Loads each fold checkpoint once for blind inference on temporal validation
 #      (n = 13), post-treatment (n = 34), and external TCGA-BLCA (n = 79) slides
 # Manuscript mapping: Fig. 7a-b,g-i
@@ -31,10 +32,27 @@ from sklearn.model_selection import KFold
 TILE_ROOT      = "data/HE_WSI/tiles_20x_macenko"
 TILE_LABEL_CSV = "data/HE_WSI/discovery39_serial_mIHC_tile_labels.csv"
 SLIDE_META_CSV = "data/HE_WSI/all_slides_manifest.csv"
-SHAPLEY_TOP12  = "results/07_HE_Pathology/01_shapley_ranking/exact_shapley_14features_2to14.csv"
 SLIDE_GT_CSV   = "results/06_mIHC/05_topology_and_prognosis/all50_qc_18plex_14features.csv"
 UNI2H_CKPT     = "pretrained/UNI2-h/pytorch_model.bin"
 OUT_DIR        = "results/07_HE_Pathology/02_uni2h_virtual_cn"
+
+# 12 prespecified discovery-cohort spatial targets (FIG6_TOP12; derived solely
+# from Module 06 discovery spatial proteomics, excluding all bulk-abundance
+# controls and with zero exposure to temporal validation slides or outcomes).
+PRESPECIFIED_DISCOVERY_TOP12 = [
+    ("Vasc_CD20TLS_vs_M1_log2",            +1.0),
+    ("CN7_PanCK_Near100um_CN1_HER2_Frac",  +1.0),
+    ("Tile_HER2_Vasc_CoLoc_frac",          +1.0),
+    ("CN_VascImm_vs_M1_log2",              +1.0),
+    ("CN_VascImm_vs_M1CAF_log2",           +1.0),
+    ("CN5_Vasc_vs_CN4_SMA_log2",           +1.0),
+    ("Vasc_Near50um_M1_Frac",              -1.0),
+    ("CN1_HER2_Near100um_CN3_M1_Frac",     -1.0),
+    ("CN9_Bcell_vs_CN3_M1_log2",           +1.0),
+    ("CN1_HER2_Near100um_CN5_Vasc_Frac",   +1.0),
+    ("CD8_Near50um_Vasc_Frac",             +1.0),
+    ("Tile_CN5_Vasc_rich_frac",            +1.0),
+]
 
 os.makedirs(OUT_DIR, exist_ok=True)
 os.makedirs(os.path.join(OUT_DIR, "checkpoints"), exist_ok=True)
@@ -180,9 +198,8 @@ def main():
     tiles_disc = pd.read_csv(TILE_LABEL_CSV)
     manifest = pd.read_csv(SLIDE_META_CSV)
     gt_df = pd.read_csv(SLIDE_GT_CSV).set_index("slide_id")
-    top12_df = pd.read_csv(SHAPLEY_TOP12)
-    top12_cols = top12_df.loc[top12_df["selected_top12_for_HE"], "feature"].tolist()
-    top12_dirs = top12_df.loc[top12_df["selected_top12_for_HE"], "direction"].to_numpy(dtype=np.float64)
+    top12_cols = [col for col, _ in PRESPECIFIED_DISCOVERY_TOP12]
+    top12_dirs = np.array([sgn for _, sgn in PRESPECIFIED_DISCOVERY_TOP12], dtype=np.float64)
 
     disc_pts = sorted(tiles_disc["patient_id"].unique())
     kf = KFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
